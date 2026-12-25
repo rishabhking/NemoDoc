@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.wrangler/
+.cloudflare/
+.dev.vars*
+.env*
+.DS_Store
+
+# Internal planning and working notes
+/PLANNER.md
+/SRS.md
+/REQUIREMENTS-QUESTIONS.md
+/IMPLEMENTATION*.md
+/IDEAS*.md
+/implementation*.md
+/ideas*.md
+/docs/internal/
