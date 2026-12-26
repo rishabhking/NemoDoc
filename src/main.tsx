@@ -5,6 +5,8 @@ import { StrictMode, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as encoding from 'lib0/encoding'
 import * as Y from 'yjs'
+import { Whiteboard } from './Whiteboard'
+import type { BoardChange, BoardCommand, BoardObject, Participant, PendingBoardEdit } from './board-model'
 import { createDemoDocument, documentField, isLoopback } from './demo'
 import './styles.css'
 
@@ -19,12 +21,12 @@ function Sample() {
   return <Layout status="Local sample"><h1>Sample document</h1><p>Try the editor in this tab. Changes reset when you reload.</p><DocumentEditor document={document} /></Layout>
 }
 
-function Layout({ status, children }: { status: string; children: React.ReactNode }) {
+function Layout({ status, children, wide = false }: { status: string; children: React.ReactNode; wide?: boolean }) {
   return <div className="workspace">
     <header className="masthead"><a className="brand" href="/"><span className="brand-mark" aria-hidden="true">N</span>NemoDoc</a>
       <div className="connection" role="status">{status}</div>
     </header>
-    <main className="document-area">{children}</main>
+    <main className={wide ? 'document-area document-area-wide' : 'document-area'}>{children}</main>
   </div>
 }
 
@@ -136,6 +138,11 @@ function Workspace() {
 
 function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; change: (value: object) => void; error: string }) {
   const [document, setDocument] = useState<Y.Doc | null>(null)
+  const [board, setBoard] = useState<BoardObject[] | null>(null)
+  const [pendingBoard, setPendingBoard] = useState<PendingBoardEdit[]>([])
+  const [boardNotice, setBoardNotice] = useState('')
+  const [participants, setParticipants] = useState<Participant[]>([])
+  const [view, setView] = useState<'Document' | 'Split view' | 'Full board'>('Split view')
   const [status, setStatus] = useState('Connecting')
   const [editable, setEditable] = useState(false)
   const [role, setRole] = useState(doc.role)
@@ -145,6 +152,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
   const [notice, setNotice] = useState('')
   const [requestingSeat, setRequestingSeat] = useState(false)
   const socketRef = useRef<WebSocket | null>(null)
+  const sendBoard = useRef<((command: BoardCommand) => void) | null>(null)
 
   useEffect(() => {
     // A deferred start lets React clean up a trial mount before it opens a socket.
@@ -173,14 +181,35 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       let editing = false
       let initialized = false
       let checkpointed = false
+      const unsaved = new Set<number>()
+
+      function nextEdit() {
+        unsaved.add(++sequence)
+        setStatus('Saving')
+        return sequence
+      }
+
+      function showSaveStatus() {
+        if (editing && initialized) setStatus(unsaved.size ? 'Saving' : checkpointed ? 'Saved' : 'Live')
+      }
+
+      sendBoard.current = command => {
+        if (!editing || !initialized || socket.readyState !== WebSocket.OPEN) {
+          setBoardNotice('The connection is unavailable. Reopen the document before drawing again.')
+          return
+        }
+        setBoardNotice('')
+        const number = nextEdit()
+        setPendingBoard(pending => [...pending, { sequence: number, command }])
+        socket.send(JSON.stringify({ type: 'board-command', sequence: number, command }))
+      }
 
       const sendUpdate = (update: Uint8Array, origin: unknown) => {
         if (origin === socket || !editing || socket.readyState !== WebSocket.OPEN) return
         const frame = encoding.createEncoder()
-        encoding.writeVarUint(frame, ++sequence)
+        encoding.writeVarUint(frame, nextEdit())
         encoding.writeUint8Array(frame, update)
         socket.send(encoding.toUint8Array(frame))
-        setStatus('Saving')
       }
       shared.on('update', sendUpdate)
 
@@ -195,6 +224,29 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
           return
         }
         const message = JSON.parse(event.data)
+        if (message.type === 'presence') setParticipants(message.participants)
+        if (message.type === 'board-snapshot') setBoard(message.objects)
+        if (message.type === 'board-change') {
+          const update: BoardChange = message.change
+          if (message.sequence !== undefined) setPendingBoard(pending => pending.filter(edit => edit.sequence !== message.sequence))
+          setBoard(previous => {
+            const objects = previous ?? []
+            if (update.action === 'erase') return objects.filter(object => object.id !== update.id)
+            if (update.action === 'erase-many') {
+              const erased = new Set(update.ids)
+              return objects.filter(object => !erased.has(object.id))
+            }
+            return objects.some(object => object.id === update.object.id)
+              ? objects.map(object => object.id === update.object.id ? update.object : object)
+              : [...objects, update.object]
+          })
+        }
+        if (message.type === 'board-rejected') {
+          unsaved.delete(message.sequence)
+          setPendingBoard(pending => pending.filter(edit => edit.sequence !== message.sequence))
+          setBoardNotice(message.error)
+          showSaveStatus()
+        }
         if (message.type === 'admitted') {
           if (message.reset) {
             shared.destroy()
@@ -202,6 +254,8 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
             shared.on('update', sendUpdate)
             initialized = false
             sequence = message.sequence
+            unsaved.clear()
+            setPendingBoard([])
           }
           editing = message.editing
           checkpointed = message.saved === true
@@ -212,9 +266,13 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
             message.changed && !editing && message.role === 'viewer' ? 'Your access changed. You’re viewing read-only.' :
             !editing && message.role !== 'viewer' ? 'All five editor seats are in use. You’re viewing read-only.' : '')
           if (!editing && initialized) setStatus('Read-only')
-          if (initialized && editing) setStatus(checkpointed ? 'Saved' : 'Live')
+          showSaveStatus()
         }
-        if (editing && message.type === 'saved' && message.sequence === sequence) setStatus('Saved')
+        if (message.type === 'saved') {
+          for (const pending of unsaved) if (pending <= message.sequence) unsaved.delete(pending)
+          checkpointed = true
+          showSaveStatus()
+        }
         if (editing && message.type === 'save-error') setStatus('Save delayed')
         if (message.type === 'seat-unavailable') {
           setRequestingSeat(false)
@@ -229,6 +287,8 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         setRequestingSeat(false)
         editing = false
         setEditable(false)
+        setParticipants([])
+        setPendingBoard([])
         setStatus(event.code === 4003 ? 'Access changed' : 'Disconnected')
         if (event.code === 4003) setNotice('Your access changed. Reopen the document to check your permissions.')
         if (event.code === 4010) setNotice('Your editing connection expired. Refresh the page to rejoin.')
@@ -242,11 +302,12 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         socket.close()
         shared.destroy()
         socketRef.current = null
+        sendBoard.current = null
       }
     }
   }, [doc.id, token])
 
-  return <Layout status={status}>
+  return <Layout status={status} wide={view !== 'Document'}>
     <h1>{doc.title}</h1>
     <p role="status">{notice}</p>
     {error && <p role="alert">{error}</p>}
@@ -279,7 +340,22 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       setRequestingSeat(true)
       socket.send('seat')
     }}>{requestingSeat ? 'Checking for a seat…' : 'Request an editor seat'}</button>}
-    {document ? <DocumentEditor document={document} editable={editable} /> : <p>Waiting for room access.</p>}
+    {participants.length > 0 && <ul className="room-participants" aria-label="People in this document">
+      {participants.map(person => <li key={person.id}>{person.name} <span>· {person.editing ? 'Editing' : 'Viewing'}</span></li>)}
+    </ul>}
+    {document ? <>
+      <div className="room-views" role="group" aria-label="Workspace view">
+        {(['Document', 'Split view', 'Full board'] as const).map(option => <button key={option} type="button"
+          aria-pressed={view === option} onClick={() => setView(option)}>{option}</button>)}
+      </div>
+      <div className={view === 'Split view' ? 'room-panels room-panels-split' : 'room-panels'}>
+        <div hidden={view === 'Full board'}><DocumentEditor document={document} editable={editable} /></div>
+        <div hidden={view === 'Document'}>
+          {boardNotice && <p role="status">{boardNotice}</p>}
+          {board && <Whiteboard objects={board} pending={pendingBoard} editable={editable} onCommand={command => sendBoard.current?.(command)} />}
+        </div>
+      </div>
+    </> : <p>Waiting for room access.</p>}
   </Layout>
 }
 

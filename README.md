@@ -1,6 +1,6 @@
 # NemoDoc
 
-NemoDoc is a real-time rich-text editor built with React, TypeScript, Tiptap, and Yjs. The local workspace supports private documents, editor and viewer links, guest access, and durable saves. A document supports up to five simultaneous editors and fifteen connected sessions.
+NemoDoc is a real-time rich-text editor with a shared whiteboard, built with React, TypeScript, Tiptap, and Yjs. The local workspace supports private documents, editor and viewer links, guest access, and durable saves. A document supports up to five simultaneous editors and fifteen connected sessions.
 
 ## Quick start
 
@@ -31,8 +31,8 @@ Open the app using `127.0.0.1` so the hostname matches the callback. If Google r
 
 1. Sign in with the configured owner account and create a document. New documents start private.
 2. Select **Editor link** in the sharing settings, then click **Update access**. Open the copied link in a separate browser profile. Join as a guest or sign in, depending on the link settings.
-3. Edit from either window and verify the change appears in the other. A **Viewer link** grants read-only access, and switching sharing to **Private** revokes link access.
-4. Wait for **Saved** in the window that made the edit. Restart the dev server and reopen the document to verify that its saved text was restored.
+3. Edit from either window and verify the change appears in the other. Use **Split view** or **Full board** to draw with a pen or pencil, add a rectangle or ellipse, or move an object with **Select**. Use **Eraser** to click one object or **Swipe eraser** to remove every whole object touched by the sweep.
+4. A **Viewer link** grants read-only access, and switching sharing to **Private** revokes link access. Wait for **Saved** in the window that made the last edit before restarting the server. Reopen the document to verify that saved text and drawings were restored.
 
 ## Architecture
 

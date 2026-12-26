@@ -1,6 +1,6 @@
 # ADR 001 · Use Yjs for shared rich text
 
-**Status:** Accepted for the Day 1 prototype.
+**Status:** Accepted.
 
 Two people must be able to edit the same paragraph. Each person's keystrokes should appear immediately in their own editor while the other person's updates are in transit.
 
@@ -8,4 +8,4 @@ Use Yjs and Tiptap's Collaboration extension. Yjs encodes document changes as bi
 
 Operational transformation is another way to preserve concurrent edits. It transforms operations against concurrent operations and depends on a correct transformation model for editor actions. An existing Yjs integration gives this project rich-text merging and a state-vector sync protocol while leaving room routing, permission checks, and save acknowledgments as application design work.
 
-The application still owns the meaning of **Saved**, who may submit an update, and how a rejected local change is handled. Day 1 verifies local convergence and joining a room with current content. Persistence and access control are separate acceptance checks.
+The application still owns the meaning of **Saved**, who may submit an update, and how a rejected local change is handled. Verify convergence by editing in two browsers and opening a new session with the current room content. Verify persistence by reopening the saved state after a runtime restart.

@@ -3,6 +3,8 @@ import * as Y from 'yjs'
 import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
 import { createDemoDocument } from '../src/demo'
+import type { BoardObject } from '../src/board-model'
+import { applyBoardCommand } from './board-commands'
 import { Directory, cookie, googleStart, googleCallback, sessionCookie, type Actor, type DocumentInfo, type GoogleSettings } from './identity'
 
 export { Directory }
@@ -14,11 +16,13 @@ interface Env extends GoogleSettings {
 
 type Role = 'owner' | 'editor' | 'viewer'
 type RoomInfo = DocumentInfo & { owner: string; trashed: boolean; share: { token: string; role: 'editor' | 'viewer'; signIn: boolean } | null }
-type Client = { actor: Actor; token: string; role: Role; editing: boolean; downgraded?: boolean; sequence: number; tokens: number; refill: number; expires: number }
+type Client = { id: string; actor: Actor; token: string; role: Role; editing: boolean; downgraded?: boolean; sequence: number; tokens: number; refill: number; expires: number }
 const joinTimeout = 8000
 const idleTimeout = 90000
 const editorLimit = 5
 const maxUpdate = 64 * 1024
+// A swipe can carry one UUID for every object on the board.
+const maxBoardCommand = 96 * 1024
 const maxCheckpoint = 512 * 1024
 const failure = (error: string, status: number) => Response.json({ error }, { status })
 
@@ -133,6 +137,8 @@ export default {
 
 export class CollaborationRoom extends DurableObject<Env> {
   private document = createDemoDocument()
+  private board = new Map<string, BoardObject>()
+  private boardDirty = false
   private info?: RoomInfo
   private grants: Record<string, string> = {}
   private clients = new Map<WebSocket, Client>()
@@ -146,6 +152,8 @@ export class CollaborationRoom extends DurableObject<Env> {
       this.info = await ctx.storage.get<RoomInfo>('info')
       this.grants = await ctx.storage.get<Record<string, string>>('grants') ?? {}
       const snapshot = await ctx.storage.get<Uint8Array>('snapshot')
+      const board = await ctx.storage.get<BoardObject[]>('board')
+      for (const object of board ?? []) this.board.set(object.id, object)
       if (snapshot) {
         this.document.destroy()
         this.document = new Y.Doc()
@@ -217,6 +225,7 @@ export class CollaborationRoom extends DurableObject<Env> {
         if (reset) socket.send(Y.encodeStateAsUpdate(this.document))
       }
     }
+    this.broadcastPresence()
     await stored
     await this.project()
     return this.info.trashed ? { trashed: true } : this.open(actor, '')
@@ -241,28 +250,58 @@ export class CollaborationRoom extends DurableObject<Env> {
     socket.binaryType = 'arraybuffer'
     socket.accept()
     const now = Date.now()
-    const client: Client = { actor, token, role, editing, sequence: 0, tokens: 40, refill: now, expires: now + joinTimeout }
+    const client: Client = { id: crypto.randomUUID(), actor, token, role, editing, sequence: 0, tokens: 40, refill: now, expires: now + joinTimeout }
     this.clients.set(socket, client)
-    const remove = () => this.clients.delete(socket)
+    const remove = () => {
+      if (this.clients.delete(socket)) this.broadcastPresence()
+    }
     socket.addEventListener('close', remove)
     socket.addEventListener('error', remove)
     socket.addEventListener('message', event => this.receive(socket, client, event.data))
     socket.send(JSON.stringify({ type: 'admitted', role, editing, saved: !this.dirty.size && !this.saving }))
     socket.send(Y.encodeStateAsUpdate(this.document))
+    socket.send(JSON.stringify({ type: 'board-snapshot', objects: [...this.board.values()] }))
+    this.broadcastPresence()
     return new Response(null, { status: 101, webSocket: remote, headers: { 'Sec-WebSocket-Protocol': 'nemodoc' } })
   }
 
   private pruneClients() {
     const now = Date.now()
+    const count = this.clients.size
     for (const [socket, client] of this.clients) {
       if (socket.readyState === WebSocket.OPEN && client.expires > now) continue
       this.clients.delete(socket)
       if (socket.readyState === WebSocket.OPEN) socket.close(4010, 'Room connection expired')
     }
+    if (this.clients.size !== count) this.broadcastPresence()
   }
 
   private editorCount() {
     return [...this.clients.values()].filter(client => client.editing).length
+  }
+
+  private broadcast(message: string | Uint8Array, sender?: WebSocket) {
+    for (const [peer, client] of this.clients) {
+      if (peer === sender || peer.readyState !== WebSocket.OPEN || this.roleFor(client.actor, client.token) !== client.role) continue
+      try { peer.send(message) } catch { this.clients.delete(peer) }
+    }
+  }
+
+  private broadcastPresence() {
+    const participants = [...this.clients.entries()]
+      .filter(([socket, client]) => socket.readyState === WebSocket.OPEN && this.roleFor(client.actor, client.token) === client.role)
+      .map(([, client]) => ({ id: client.id, name: client.actor.name, editing: client.editing }))
+    this.broadcast(JSON.stringify({ type: 'presence', participants }))
+  }
+
+  private acceptEdit(socket: WebSocket, client: Client, sequence: number) {
+    client.sequence = sequence
+    this.info!.updatedAt = Date.now()
+    this.info!.lastEditedBy = client.actor.name
+    this.info!.lastEditedById = client.actor.id
+    this.dirty.set(socket, sequence)
+    this.scheduleSave()
+    if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'accepted', sequence }))
   }
 
   private receive(socket: WebSocket, client: Client, message: unknown) {
@@ -276,7 +315,7 @@ export class CollaborationRoom extends DurableObject<Env> {
     client.refill = now
     if (client.tokens < 1) return socket.close(4008, 'Update rate exceeded')
     client.tokens -= 1
-    if (message === 'heartbeat') return
+    if (message === 'heartbeat') return this.pruneClients()
     if (message === 'seat') {
       const role = this.roleFor(client.actor, client.token)
       if (!role) return socket.close(4003, 'Access changed')
@@ -288,14 +327,31 @@ export class CollaborationRoom extends DurableObject<Env> {
       client.editing = true
       client.downgraded = false
       socket.send(JSON.stringify({ type: 'admitted', role, editing: true, seatRequested: true, saved: !this.dirty.size && !this.saving }))
+      this.broadcastPresence()
       return
     }
-    if (!(message instanceof ArrayBuffer) || message.byteLength > maxUpdate) return socket.close(1009, 'Update is too large')
     if (!client.editing && client.downgraded) return
     if (!client.editing || this.roleFor(client.actor, client.token) !== client.role) {
       return socket.close(4003, 'Write access denied')
     }
     try {
+      if (typeof message === 'string') {
+        if (message.length > maxBoardCommand) return socket.close(1009, 'Update is too large')
+        const frame = JSON.parse(message)
+        if (frame?.type !== 'board-command' || frame.sequence !== client.sequence + 1) return socket.close(1008, 'Invalid board command sequence')
+        const change = applyBoardCommand(this.board, frame.command)
+        if ('error' in change) {
+          client.sequence = frame.sequence
+          socket.send(JSON.stringify({ type: 'board-rejected', sequence: frame.sequence, error: change.error }))
+          return
+        }
+        this.boardDirty = true
+        this.broadcast(JSON.stringify({ type: 'board-change', change }), socket)
+        this.acceptEdit(socket, client, frame.sequence)
+        socket.send(JSON.stringify({ type: 'board-change', sequence: frame.sequence, change }))
+        return
+      }
+      if (!(message instanceof ArrayBuffer) || message.byteLength > maxUpdate) return socket.close(1009, 'Update is too large')
       const frame = decoding.createDecoder(new Uint8Array(message))
       const sequence = decoding.readVarUint(frame)
       if (sequence !== client.sequence + 1) return socket.close(1008, 'Invalid update sequence')
@@ -309,18 +365,8 @@ export class CollaborationRoom extends DurableObject<Env> {
         trial.destroy()
       }
       Y.applyUpdate(this.document, update)
-      client.sequence = sequence
-      this.info!.updatedAt = Date.now()
-      this.info!.lastEditedBy = client.actor.name
-      this.info!.lastEditedById = client.actor.id
-      this.dirty.set(socket, sequence)
-      this.scheduleSave()
-      for (const [peer, peerClient] of this.clients) {
-        if (peer !== socket && peer.readyState === WebSocket.OPEN && this.roleFor(peerClient.actor, peerClient.token) === peerClient.role) {
-          try { peer.send(update) } catch { this.clients.delete(peer) }
-        }
-      }
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'accepted', sequence }))
+      this.broadcast(update, socket)
+      this.acceptEdit(socket, client, sequence)
     } catch {
       socket.close(1003, 'Invalid update')
     }
@@ -335,8 +381,13 @@ export class CollaborationRoom extends DurableObject<Env> {
     this.saving = true
     const batch = this.dirty
     this.dirty = new Map()
+    const boardChanged = this.boardDirty
+    this.boardDirty = false
     try {
-      await this.ctx.storage.put({ info: this.info!, snapshot: Y.encodeStateAsUpdate(this.document) })
+      await this.ctx.storage.put({
+        info: this.info!, snapshot: Y.encodeStateAsUpdate(this.document),
+        ...(boardChanged ? { board: [...this.board.values()] } : {}),
+      })
       for (const [socket, sequence] of batch) {
         if (socket.readyState === WebSocket.OPEN) {
           try { socket.send(JSON.stringify({ type: 'saved', sequence })) } catch { this.clients.delete(socket) }
@@ -344,6 +395,7 @@ export class CollaborationRoom extends DurableObject<Env> {
       }
       this.ctx.waitUntil(this.project().catch(() => undefined))
     } catch {
+      this.boardDirty ||= boardChanged
       for (const [socket, sequence] of batch) {
         if (!this.dirty.has(socket)) this.dirty.set(socket, sequence)
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'save-error' }))

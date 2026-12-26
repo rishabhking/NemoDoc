@@ -1,7 +1,5 @@
 import * as Y from 'yjs'
 
-export const demoRoom = 'day-one'
-export const collaborationPath = '/api/collaboration'
 export const documentField = 'content'
 
 export const isLoopback = (hostname: string) =>
