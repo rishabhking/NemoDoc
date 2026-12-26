@@ -123,3 +123,14 @@ button, select { font: inherit; }
   .editor-frame { overflow: visible; border: 0; box-shadow: none; }
   .editor-paper .tiptap { min-height: 0; padding: 0; outline: none; }
 }
+
+.brand { text-decoration: none; }
+.document-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-block: 14px; }
+.document-actions form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.workspace input, .workspace form button, .document-actions button, .document-actions select {
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+}
+[hidden].toolbar { display: none; }

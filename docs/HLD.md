@@ -40,13 +40,27 @@ See the [Yjs decision record](adr/001-yjs-for-text.md) for the synchronization t
 3. The browser sends a binary Yjs update over an open WebSocket. The room decodes it, applies it, and relays it to the other browser.
 4. The other browser applies the same update to its own Yjs document. Tiptap renders the new text there. A late browser exchanges state with the room to catch up.
 
-**Live** means the browser and room completed their initial synchronization. The room's copy is in memory, so it can help a joining browser catch up while it runs. A future **Saved** state means SQLite confirmed the write and the room can recover that state after a restart.
+The room's in-memory copy can help a joining browser catch up while it runs. **Saved** means SQLite confirmed the write and the room can recover that state after a restart.
 
-## Day 2 design work
+## Day 2 · Private rooms and saving
 
-Introduce real document IDs and owner and collaborator roles before enabling networked editing on the hosted build. Add SQLite checkpoints before introducing a durable **Saved** signal. The room owns live editing and access decisions. The directory indexes accounts and documents.
+Google returns an authorization code. The server exchanges it directly with Google, validates the identity claims and nonce, and issues an opaque session cookie. The allowed Google email may create documents. A guest session can only exercise permissions granted by a share link. The room checks access before sending the initial snapshot and checks current role and admission again before accepting each write.
 
-For Google sign-in, use an OAuth web application client in the owner's Google Cloud project. Register the exact callback URI once the endpoint and Cloudflare host exist. The callback path planned for Day 2 is `/api/auth/google/callback`, with loopback used during development. Store the client secret as local and deployed configuration. [Google OpenID Connect setup](https://developers.google.com/identity/openid-connect/openid-connect)
+The local directory uses a SQLite-backed Durable Object to index documents and hold browser sessions. Each document has a separate SQLite-backed room. This keeps the Day 2 prototype self-contained; the SRS recommends D1 for the eventual directory. The first directory request is limited to a recent page of 25 documents.
+
+The browser numbers its updates for the lifetime of a socket. The room relays accepted edits immediately. About every five seconds while dirty, the room stores the Yjs checkpoint and edit metadata together. The `saved` message acknowledges the sequence covered by the completed write. The editor switches from **Saving** to **Saved** only after the acknowledgment covers its latest local update. Rejoining reads the room’s current state, and a new runtime restores the latest checkpoint from storage. Full offline replay and per-user permission overrides are later planner chunks.
+
+| Role | Join the room | Submit edits | Manage sharing |
+| --- | --- | --- | --- |
+| Owner | Yes, with the owner’s session | Yes, with an editor seat | Yes |
+| Editor | Yes, through a valid grant | Yes, with an editor seat | |
+| Viewer | Yes, through a valid grant | | |
+
+The join response sends an `admitted` message with the role and seat, followed by the current Yjs snapshot. Each write is a binary frame with a sequence number and Yjs update. `accepted` confirms that the room applied it, while `saved` confirms the persisted checkpoint. An editor-to-viewer change sends a fresh snapshot so the viewer’s local copy contains the room’s accepted state. The room closes a socket when its read permission is revoked.
+
+Editor seats belong to active connections. The browser sends a heartbeat after joining and periodically while connected. The room removes closed and expired connections before assigning a seat. A seat request either upgrades the reader or returns a reason the seat is unavailable.
+
+For local Google sign-in, register `http://127.0.0.1:5173/api/auth/google/callback` on the owner’s OAuth web application client and put the credentials in the ignored local configuration. Keep the public route paused. [Google OpenID Connect setup](https://developers.google.com/identity/openid-connect/openid-connect)
 
 ## Pagination feasibility
 

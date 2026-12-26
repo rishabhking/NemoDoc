@@ -1,99 +1,356 @@
 import { DurableObject } from 'cloudflare:workers'
-import * as decoding from 'lib0/decoding'
+import * as Y from 'yjs'
 import * as encoding from 'lib0/encoding'
-import * as sync from 'y-protocols/sync'
-import { collaborationPath, createDemoDocument, demoRoom, isLoopback } from '../src/demo'
+import * as decoding from 'lib0/decoding'
+import { createDemoDocument } from '../src/demo'
+import { Directory, cookie, googleStart, googleCallback, sessionCookie, type Actor, type DocumentInfo, type GoogleSettings } from './identity'
 
-interface Env {
+export { Directory }
+
+interface Env extends GoogleSettings {
   ROOMS: DurableObjectNamespace<CollaborationRoom>
+  DIRECTORY: DurableObjectNamespace<Directory>
 }
 
-const syncMessage = 0
-const maxMessageBytes = 64 * 1024
+type Role = 'owner' | 'editor' | 'viewer'
+type RoomInfo = DocumentInfo & { owner: string; trashed: boolean; share: { token: string; role: 'editor' | 'viewer'; signIn: boolean } | null }
+type Client = { actor: Actor; token: string; role: Role; editing: boolean; downgraded?: boolean; sequence: number; tokens: number; refill: number; expires: number }
+const joinTimeout = 8000
+const idleTimeout = 90000
+const editorLimit = 5
+const maxUpdate = 64 * 1024
+const maxCheckpoint = 512 * 1024
+const failure = (error: string, status: number) => Response.json({ error }, { status })
+
+class InvalidBody extends Error {}
+
+async function readBody<T>(request: Request): Promise<T> {
+  const reader = request.body?.getReader()
+  if (!reader) throw new InvalidBody()
+  const decoder = new TextDecoder()
+  let text = ''
+  let bytes = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      bytes += value.byteLength
+      if (bytes > 4096) {
+        await reader.cancel()
+        throw new InvalidBody()
+      }
+      text += decoder.decode(value, { stream: true })
+    }
+    const parsed = JSON.parse(text + decoder.decode())
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new InvalidBody()
+    return parsed as T
+  } catch {
+    throw new InvalidBody()
+  } finally {
+    reader.releaseLock()
+  }
+}
 
 export default {
-  fetch(request, env) {
+  async fetch(request, env) {
     const url = new URL(request.url)
+    const path = url.pathname
+    const directory = env.DIRECTORY.getByName('directory')
+    try {
+      if (request.method !== 'GET' && request.headers.get('Origin') !== url.origin) return failure('Origin not allowed', 403)
+      if (path === '/api/auth/google' && request.method === 'GET') return googleStart(url, env)
+      if (path === '/api/auth/google/callback' && request.method === 'GET') return await googleCallback(request, url, env, directory)
 
-    if (!import.meta.env.DEV || !isLoopback(url.hostname) || url.pathname !== `${collaborationPath}/${demoRoom}`) {
-      return new Response('Not found', { status: 404 })
+      const key = sessionCookie(request, 'nd_session')
+      const actor = key ? await directory.session(key) : null
+      if (path === '/api/session' && request.method === 'GET') return Response.json({ actor }, { headers: { 'Cache-Control': 'no-store' } })
+      if (path === '/api/session' && request.method === 'DELETE') {
+        if (key) await directory.signOut(key)
+        return new Response(null, { status: 204, headers: { 'Set-Cookie': cookie(url, 'nd_session', '', 0) } })
+      }
+      if (path === '/api/guest' && request.method === 'POST') {
+        if (actor) return Response.json({ actor })
+        const { name, id, share } = await readBody<{ name?: string; id?: string; share?: string }>(request)
+        if (typeof name !== 'string' || !name.trim() || name.trim().length > 60 ||
+            typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id) || typeof share !== 'string') return failure('Enter a guest name and use a valid share link', 400)
+        const guest: Actor = { id: 'guest:' + crypto.randomUUID(), name: name.trim(), signedIn: false, canCreate: false }
+        if (!await env.ROOMS.getByName(id).access(guest, share)) return failure('This link is unavailable or requires Google sign-in', 403)
+        const session = await directory.createSession(guest)
+        return Response.json({ actor: guest }, { headers: { 'Set-Cookie': cookie(url, 'nd_session', session, 7 * 86400) } })
+      }
+      if (!actor) return failure('Sign in or open a share link as a guest', 401)
+
+      if (path === '/api/documents' && request.method === 'GET') {
+        const list = await directory.list(actor.id)
+        const verified = await Promise.all(list.map(async item => {
+          if (!item.shared) return item
+          const room = env.ROOMS.getByName(item.id)
+          return await room.rememberedAccess(actor) ? item : null
+        }))
+        return Response.json(verified.filter(Boolean), { headers: { 'Cache-Control': 'no-store' } })
+      }
+      if (path === '/api/documents' && request.method === 'POST') {
+        if (!actor.canCreate) return failure('Only the configured owner can create documents', 403)
+        const { title } = await readBody<{ title?: string }>(request)
+        if (title !== undefined && typeof title !== 'string') return failure('Enter a valid title', 400)
+        const id = crypto.randomUUID()
+        await env.ROOMS.getByName(id).initialize(id, actor, title?.trim().slice(0, 100) || 'Untitled document')
+        return Response.json({ id }, { status: 201 })
+      }
+
+      const match = /^\/api\/documents\/([a-f0-9-]{36})(?:\/(open|socket))?$/.exec(path)
+      if (!match) return failure('Not found', 404)
+      const [, id, action] = match
+      const room = env.ROOMS.getByName(id)
+      if (action === 'open' && request.method === 'POST') {
+        const { share } = await readBody<{ share?: string }>(request)
+        const result = await room.open(actor, typeof share === 'string' ? share : '')
+        if (result?.role !== 'owner' && result && actor.signedIn) await directory.remember(actor.id, id)
+        return result ? Response.json(result, { headers: { 'Cache-Control': 'no-store' } }) : failure('Document unavailable', 403)
+      }
+      if (action === 'socket' && request.method === 'GET') {
+        if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket' || request.headers.get('Origin') !== url.origin) {
+          return failure('Same-origin WebSocket upgrade required', 403)
+        }
+        const protocols = request.headers.get('Sec-WebSocket-Protocol')?.split(',').map(value => value.trim()) ?? []
+        if (!protocols.includes('nemodoc')) return failure('Unsupported protocol', 400)
+        return room.fetch(new Request(url, { headers: {
+          Upgrade: 'websocket', 'X-Nemo-Actor': JSON.stringify(actor), 'X-Nemo-Share': protocols.find(value => value.startsWith('share.'))?.slice(6) ?? '',
+        } }))
+      }
+      if (!action && request.method === 'PATCH') {
+        const change = await readBody<{ title?: string; role?: string; signIn?: boolean; trashed?: boolean }>(request)
+        const result = await room.configure(actor, change)
+        return result ? Response.json(result) : failure('Owner access required', 403)
+      }
+      return failure('Not found', 404)
+    } catch (error) {
+      if (error instanceof InvalidBody) return failure('Send a JSON object of up to 4 KB', 400)
+      return failure('The request could not be completed. Try again.', 503)
     }
-
-    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
-      return new Response('WebSocket upgrade required', { status: 426 })
-    }
-
-    if (request.headers.get('Origin') !== url.origin) {
-      return new Response('Origin not allowed', { status: 403 })
-    }
-
-    return env.ROOMS.getByName(demoRoom).fetch(request)
   },
 } satisfies ExportedHandler<Env>
 
 export class CollaborationRoom extends DurableObject<Env> {
-  private readonly document = createDemoDocument()
-  private readonly clients = new Set<WebSocket>()
+  private document = createDemoDocument()
+  private info?: RoomInfo
+  private grants: Record<string, string> = {}
+  private clients = new Map<WebSocket, Client>()
+  private dirty = new Map<WebSocket, number>()
+  private timer?: ReturnType<typeof setTimeout>
+  private saving = false
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
-
-    this.document.on('update', (update: Uint8Array, sender: unknown) => {
-      const encoder = encoding.createEncoder()
-      encoding.writeVarUint(encoder, syncMessage)
-      sync.writeUpdate(encoder, update)
-
-      const message = encoding.toUint8Array(encoder)
-      for (const client of this.clients) {
-        if (client !== sender && client.readyState === WebSocket.OPEN) {
-          try {
-            client.send(message)
-          } catch {
-            this.clients.delete(client)
-          }
-        }
+    ctx.blockConcurrencyWhile(async () => {
+      this.info = await ctx.storage.get<RoomInfo>('info')
+      this.grants = await ctx.storage.get<Record<string, string>>('grants') ?? {}
+      const snapshot = await ctx.storage.get<Uint8Array>('snapshot')
+      if (snapshot) {
+        this.document.destroy()
+        this.document = new Y.Doc()
+        Y.applyUpdate(this.document, snapshot)
       }
     })
   }
 
-  fetch() {
-    const { 0: client, 1: server } = new WebSocketPair()
-
-    // The local room keeps its document in memory. Checkpointing comes before hibernation.
-    server.binaryType = 'arraybuffer'
-    server.accept()
-    this.clients.add(server)
-
-    const removeClient = () => this.clients.delete(server)
-    server.addEventListener('close', removeClient)
-    server.addEventListener('error', removeClient)
-    server.addEventListener('message', (event) => this.handleMessage(server, event.data))
-
-    const encoder = encoding.createEncoder()
-    encoding.writeVarUint(encoder, syncMessage)
-    sync.writeSyncStep1(encoder, this.document)
-    server.send(encoding.toUint8Array(encoder))
-
-    return new Response(null, { status: 101, webSocket: client })
+  async initialize(id: string, actor: Actor, title: string) {
+    if (this.info) throw new Error('Document already exists')
+    const now = Date.now()
+    this.info = { id, owner: actor.id, title, createdAt: now, updatedAt: now, lastEditedBy: actor.name, lastEditedById: actor.id, trashed: false, share: null }
+    await this.ctx.storage.put({ info: this.info, snapshot: Y.encodeStateAsUpdate(this.document) })
+    await this.project()
   }
 
-  private handleMessage(server: WebSocket, message: unknown) {
-    if (!(message instanceof ArrayBuffer) || message.byteLength > maxMessageBytes) {
-      server.close(1009, 'Expected a bounded binary message')
-      return
+  private async project() {
+    if (this.info) await this.env.DIRECTORY.getByName('directory').project(this.info, this.info.owner, this.info.trashed)
+  }
+
+  async rememberedAccess(actor: Actor) {
+    return !!this.roleFor(actor, '')
+  }
+
+  async access(actor: Actor, token: string) {
+    return this.roleFor(actor, token)
+  }
+
+  private roleFor(actor: Actor, token: string): Role | null {
+    const info = this.info
+    if (!info || info.trashed) return null
+    if (actor.id === info.owner) return 'owner'
+    if (!info.share || (info.share.signIn && !actor.signedIn)) return null
+    return (token === info.share.token || this.grants[actor.id] === info.share.token) ? info.share.role : null
+  }
+
+  async open(actor: Actor, token: string) {
+    const role = this.roleFor(actor, token)
+    if (!role || !this.info) return null
+    if (actor.signedIn && role !== 'owner' && token === this.info.share?.token && this.grants[actor.id] !== token) {
+      this.grants[actor.id] = token
+      await this.ctx.storage.put('grants', this.grants)
+    }
+    const { owner: _owner, lastEditedById: _lastEditedById, share, ...info } = this.info
+    return { ...info, role, share: role === 'owner' ? share : null }
+  }
+
+  async configure(actor: Actor, change: { title?: string; role?: string; signIn?: boolean; trashed?: boolean }) {
+    if (!this.info || this.info.owner !== actor.id || this.info.trashed) return null
+    if (typeof change.title === 'string' && change.title.trim()) this.info.title = change.title.trim().slice(0, 100)
+    if (change.role === 'viewer' || change.role === 'editor') {
+      this.info.share = { token: this.info.share?.token ?? crypto.randomUUID(), role: change.role, signIn: change.signIn === true }
+    } else if (change.role === 'private') {
+      this.info.share = null
+      this.grants = {}
+    }
+    if (change.trashed === true) this.info.trashed = true
+    const stored = this.ctx.storage.put({ info: this.info, grants: this.grants })
+    for (const [socket, client] of this.clients) {
+      const role = this.roleFor(client.actor, client.token)
+      if (socket.readyState !== WebSocket.OPEN) continue
+      if (!role) socket.close(4003, 'Access changed')
+      else if (role !== client.role) {
+        const reset = client.editing && role === 'viewer'
+        client.role = role
+        client.editing = role !== 'viewer' && client.editing
+        client.downgraded = reset || client.downgraded
+        socket.send(JSON.stringify({ type: 'admitted', role, editing: client.editing, changed: true, reset, sequence: client.sequence }))
+        if (reset) socket.send(Y.encodeStateAsUpdate(this.document))
+      }
+    }
+    await stored
+    await this.project()
+    return this.info.trashed ? { trashed: true } : this.open(actor, '')
+  }
+
+  async fetch(request: Request) {
+    const actor = JSON.parse(request.headers.get('X-Nemo-Actor')!) as Actor
+    const token = request.headers.get('X-Nemo-Share') ?? ''
+    const role = this.roleFor(actor, token)
+    if (!role) return failure('Document unavailable', 403)
+    this.pruneClients()
+    if (this.clients.size >= 15) {
+      const { 0: remote, 1: socket } = new WebSocketPair()
+      socket.accept()
+      socket.send(JSON.stringify({ type: 'capacity' }))
+      socket.close(4009, 'Room full')
+      return new Response(null, { status: 101, webSocket: remote, headers: { 'Sec-WebSocket-Protocol': 'nemodoc' } })
     }
 
+    const editing = role !== 'viewer' && this.editorCount() < editorLimit
+    const { 0: remote, 1: socket } = new WebSocketPair()
+    socket.binaryType = 'arraybuffer'
+    socket.accept()
+    const now = Date.now()
+    const client: Client = { actor, token, role, editing, sequence: 0, tokens: 40, refill: now, expires: now + joinTimeout }
+    this.clients.set(socket, client)
+    const remove = () => this.clients.delete(socket)
+    socket.addEventListener('close', remove)
+    socket.addEventListener('error', remove)
+    socket.addEventListener('message', event => this.receive(socket, client, event.data))
+    socket.send(JSON.stringify({ type: 'admitted', role, editing, saved: !this.dirty.size && !this.saving }))
+    socket.send(Y.encodeStateAsUpdate(this.document))
+    return new Response(null, { status: 101, webSocket: remote, headers: { 'Sec-WebSocket-Protocol': 'nemodoc' } })
+  }
+
+  private pruneClients() {
+    const now = Date.now()
+    for (const [socket, client] of this.clients) {
+      if (socket.readyState === WebSocket.OPEN && client.expires > now) continue
+      this.clients.delete(socket)
+      if (socket.readyState === WebSocket.OPEN) socket.close(4010, 'Room connection expired')
+    }
+  }
+
+  private editorCount() {
+    return [...this.clients.values()].filter(client => client.editing).length
+  }
+
+  private receive(socket: WebSocket, client: Client, message: unknown) {
+    const now = Date.now()
+    if (this.clients.get(socket) !== client || client.expires <= now) {
+      this.clients.delete(socket)
+      return socket.close(4010, 'Room connection expired')
+    }
+    client.expires = now + idleTimeout
+    client.tokens = Math.min(40, client.tokens + (now - client.refill) / 100)
+    client.refill = now
+    if (client.tokens < 1) return socket.close(4008, 'Update rate exceeded')
+    client.tokens -= 1
+    if (message === 'heartbeat') return
+    if (message === 'seat') {
+      const role = this.roleFor(client.actor, client.token)
+      if (!role) return socket.close(4003, 'Access changed')
+      this.pruneClients()
+      if (role === 'viewer' || (!client.editing && this.editorCount() >= editorLimit)) {
+        socket.send(JSON.stringify({ type: 'seat-unavailable', reason: role === 'viewer' ? 'read-only' : 'full' }))
+        return
+      }
+      client.editing = true
+      client.downgraded = false
+      socket.send(JSON.stringify({ type: 'admitted', role, editing: true, seatRequested: true, saved: !this.dirty.size && !this.saving }))
+      return
+    }
+    if (!(message instanceof ArrayBuffer) || message.byteLength > maxUpdate) return socket.close(1009, 'Update is too large')
+    if (!client.editing && client.downgraded) return
+    if (!client.editing || this.roleFor(client.actor, client.token) !== client.role) {
+      return socket.close(4003, 'Write access denied')
+    }
     try {
-      const decoder = decoding.createDecoder(new Uint8Array(message))
-      if (decoding.readVarUint(decoder) !== syncMessage) return
-
-      const response = encoding.createEncoder()
-      encoding.writeVarUint(response, syncMessage)
-      sync.readSyncMessage(decoder, response, this.document, server)
-
-      if (encoding.length(response) > 1) server.send(encoding.toUint8Array(response))
+      const frame = decoding.createDecoder(new Uint8Array(message))
+      const sequence = decoding.readVarUint(frame)
+      if (sequence !== client.sequence + 1) return socket.close(1008, 'Invalid update sequence')
+      const update = decoding.readTailAsUint8Array(frame)
+      const trial = new Y.Doc()
+      try {
+        Y.applyUpdate(trial, Y.encodeStateAsUpdate(this.document))
+        Y.applyUpdate(trial, update)
+        if (Y.encodeStateAsUpdate(trial).byteLength > maxCheckpoint) return socket.close(1009, 'Document storage limit reached')
+      } finally {
+        trial.destroy()
+      }
+      Y.applyUpdate(this.document, update)
+      client.sequence = sequence
+      this.info!.updatedAt = Date.now()
+      this.info!.lastEditedBy = client.actor.name
+      this.info!.lastEditedById = client.actor.id
+      this.dirty.set(socket, sequence)
+      this.scheduleSave()
+      for (const [peer, peerClient] of this.clients) {
+        if (peer !== socket && peer.readyState === WebSocket.OPEN && this.roleFor(peerClient.actor, peerClient.token) === peerClient.role) {
+          try { peer.send(update) } catch { this.clients.delete(peer) }
+        }
+      }
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'accepted', sequence }))
     } catch {
-      server.close(1003, 'Invalid synchronization message')
+      socket.close(1003, 'Invalid update')
+    }
+  }
+
+  private scheduleSave() {
+    if (!this.timer && !this.saving) this.timer = setTimeout(() => void this.flush(), 5000)
+  }
+
+  private async flush() {
+    this.timer = undefined
+    this.saving = true
+    const batch = this.dirty
+    this.dirty = new Map()
+    try {
+      await this.ctx.storage.put({ info: this.info!, snapshot: Y.encodeStateAsUpdate(this.document) })
+      for (const [socket, sequence] of batch) {
+        if (socket.readyState === WebSocket.OPEN) {
+          try { socket.send(JSON.stringify({ type: 'saved', sequence })) } catch { this.clients.delete(socket) }
+        }
+      }
+      this.ctx.waitUntil(this.project().catch(() => undefined))
+    } catch {
+      for (const [socket, sequence] of batch) {
+        if (!this.dirty.has(socket)) this.dirty.set(socket, sequence)
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'save-error' }))
+      }
+    } finally {
+      this.saving = false
+      if (this.dirty.size) this.scheduleSave()
     }
   }
 }

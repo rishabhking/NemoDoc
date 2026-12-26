@@ -3,7 +3,7 @@ import { bindings, defineConfig, exports } from 'cf/config'
 const preview = {
   name: 'nemodoc-preview',
   compatibilityDate: '2026-12-23',
-  workersDev: true,
+  workersDev: false,
 }
 
 export default defineConfig(({ mode }) => {
@@ -20,8 +20,13 @@ export default defineConfig(({ mode }) => {
       },
       exports: {
         CollaborationRoom: exports.durableObject({ storage: 'sqlite' }),
+        Directory: exports.durableObject({ storage: 'sqlite' }),
       },
       env: {
+        GOOGLE_CLIENT_ID: bindings.secret(),
+        GOOGLE_CLIENT_SECRET: bindings.secret(),
+        NEMODOC_OWNER_EMAIL: bindings.secret(),
+        DIRECTORY: bindings.durableObject({ worker: preview.name, exportName: 'Directory' }),
         ROOMS: bindings.durableObject({
           worker: preview.name,
           exportName: 'CollaborationRoom',

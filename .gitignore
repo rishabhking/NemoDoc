@@ -15,3 +15,5 @@ dist/
 /implementation*.md
 /ideas*.md
 /docs/internal/
+
+!.dev.vars.example
