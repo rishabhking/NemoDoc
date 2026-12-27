@@ -10,10 +10,10 @@ import type { BoardChange, BoardCommand, BoardObject, Participant, PendingBoardE
 import { createDemoDocument, documentField, isLoopback } from './demo'
 import './styles.css'
 
-const local = import.meta.env.DEV && isLoopback(window.location.hostname)
+const workspaceEnabled = import.meta.env.MODE === 'shared' || (import.meta.env.DEV && isLoopback(window.location.hostname))
 
 function App() {
-  return local && !new URLSearchParams(location.search).has('sample') ? <Workspace /> : <Sample />
+  return workspaceEnabled && !new URLSearchParams(location.search).has('sample') ? <Workspace /> : <Sample />
 }
 
 function Sample() {

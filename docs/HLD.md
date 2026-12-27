@@ -10,9 +10,9 @@ flowchart LR
     P[Public sample browser] -->|HTTPS| S[Worker static assets]
 ```
 
-Vite serves the browser app and a local Cloudflare Workers runtime. The Worker checks the session and same-origin WebSocket handshake, then routes the connection to the document’s Durable Object. That room owns the current text and whiteboard and broadcasts updates to connected peers.
+Vite serves the browser app and a local Cloudflare Workers runtime during development. In the hosted workspace, Cloudflare serves the static browser assets, handles API requests, and upgrades authorized connections to WSS. The Worker checks the session and same-origin handshake, then routes the connection to the document’s Durable Object. That room owns the current text and whiteboard and broadcasts updates to connected peers.
 
-The production configuration builds a static sample whose editor runs in the browser tab. The collaboration Worker and Durable Object bindings are declared for development. Cloudflare serves public static requests and stores these assets for free. [Cloudflare static asset billing](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/)
+The default build is a static sample whose editor runs in the browser tab. Development and shared deployment modes declare the collaboration Worker and Durable Object bindings. The shared mode enables the configured `workers.dev` route and receives OAuth values through server-side secret bindings. The local and hosted runtimes maintain separate storage. [Cloudflare static asset billing](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/)
 
 ```mermaid
 sequenceDiagram

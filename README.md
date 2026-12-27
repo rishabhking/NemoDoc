@@ -1,6 +1,8 @@
 # NemoDoc
 
-NemoDoc is a real-time rich-text editor with a shared whiteboard, built with React, TypeScript, Tiptap, and Yjs. The local workspace supports private documents, editor and viewer links, guest access, and durable saves. A document supports up to five simultaneous editors and fifteen connected sessions.
+NemoDoc is a real-time rich-text editor with a shared whiteboard, built with React, TypeScript, Tiptap, and Yjs. The workspace supports private documents, editor and viewer links, guest access, and durable saves. A document supports up to five simultaneous editors and fifteen connected sessions.
+
+The public demo is currently paused. You can run NemoDoc locally using the setup below. When the hosted workspace is enabled, open a share link to collaborate or try the browser-only sample. The configured owner can create private documents after signing in with Google. [Hosted workspace](https://nemodoc-preview.rishabhsagargupta.workers.dev/) · [Browser-only sample](https://nemodoc-preview.rishabhsagargupta.workers.dev/?sample=1)
 
 ## Quick start
 
@@ -40,8 +42,9 @@ The Cloudflare Worker handles authentication and routes WebSocket connections to
 
 - [Architecture and message flow](docs/HLD.md)
 - [Why NemoDoc uses Yjs](docs/adr/001-yjs-for-text.md)
+- [Release verification and operating limits](docs/verification.md)
 
-## Build and deploy the sample
+## Build and deploy
 
 ```sh
 npm run typecheck
@@ -49,6 +52,11 @@ npm run build
 npm run preview
 ```
 
-Open the [production preview](http://127.0.0.1:4173/). The production build contains a static, browser-only sample. The private workspace and collaboration server run in development mode.
+Open the [local static preview](http://127.0.0.1:4173/). For a hosted collaboration build, register the hosted HTTPS callback on the Google web client and authenticate the Cloudflare CLI with `npx --no-install cf auth login`. Use a Workers Free account and deploy with server-side credentials:
 
-To publish the static sample, authenticate with `npx --no-install cf auth login`, set `workersDev: true` in [cloudflare.config.ts](cloudflare.config.ts), and run `npm run deploy`. Cloudflare serves static assets at no charge. [Cloudflare deployment guide](https://developers.cloudflare.com/cf/projects/) · [Static asset billing](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/)
+```sh
+npm run build:shared
+npm run deploy:shared -- --secrets-file .dev.vars
+```
+
+The shared deployment creates SQLite-backed room and directory bindings. Local emulator data and hosted data are stored separately. [Cloudflare configuration](cloudflare.config.ts) · [Cloudflare deployment guide](https://developers.cloudflare.com/cf/projects/)

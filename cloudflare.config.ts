@@ -7,12 +7,14 @@ const preview = {
 }
 
 export default defineConfig(({ mode }) => {
-  // The public sample serves static assets. The collaboration room runs locally.
-  if (mode !== 'development') return { worker: preview }
+  const shared = mode === 'shared'
+  if (mode !== 'development' && !shared) return { worker: preview }
 
   return {
     worker: {
       ...preview,
+      workersDev: shared,
+      previewUrls: false,
       entrypoint: './worker/index.ts',
       assets: {
         notFoundHandling: 'single-page-application',
