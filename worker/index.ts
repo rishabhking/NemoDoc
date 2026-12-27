@@ -15,6 +15,8 @@ interface Env extends GoogleSettings {
 }
 
 type Role = 'owner' | 'editor' | 'viewer'
+type AccessRule = 'link' | 'viewer' | 'blocked'
+type KnownParticipant = Pick<Actor, 'name' | 'signedIn'> & { rule: AccessRule }
 type RoomInfo = DocumentInfo & { owner: string; trashed: boolean; share: { token: string; role: 'editor' | 'viewer'; signIn: boolean } | null }
 type Client = { id: string; actor: Actor; token: string; role: Role; editing: boolean; downgraded?: boolean; sequence: number; tokens: number; refill: number; expires: number }
 const joinTimeout = 8000
@@ -24,6 +26,7 @@ const maxUpdate = 64 * 1024
 // A swipe can carry one UUID for every object on the board.
 const maxBoardCommand = 96 * 1024
 const maxCheckpoint = 512 * 1024
+const participantPrefix = 'participant:'
 const failure = (error: string, status: number) => Response.json({ error }, { status })
 
 class InvalidBody extends Error {}
@@ -85,7 +88,7 @@ export default {
       if (!actor) return failure('Sign in or open a share link as a guest', 401)
 
       if (path === '/api/documents' && request.method === 'GET') {
-        const list = await directory.list(actor.id)
+        const list = await directory.list(actor.id, (url.searchParams.get('q') ?? '').trim().slice(0, 100))
         const verified = await Promise.all(list.map(async item => {
           if (!item.shared) return item
           const room = env.ROOMS.getByName(item.id)
@@ -102,7 +105,7 @@ export default {
         return Response.json({ id }, { status: 201 })
       }
 
-      const match = /^\/api\/documents\/([a-f0-9-]{36})(?:\/(open|socket))?$/.exec(path)
+      const match = /^\/api\/documents\/([a-f0-9-]{36})(?:\/(open|socket|access))?$/.exec(path)
       if (!match) return failure('Not found', 404)
       const [, id, action] = match
       const room = env.ROOMS.getByName(id)
@@ -121,6 +124,20 @@ export default {
         return room.fetch(new Request(url, { headers: {
           Upgrade: 'websocket', 'X-Nemo-Actor': JSON.stringify(actor), 'X-Nemo-Share': protocols.find(value => value.startsWith('share.'))?.slice(6) ?? '',
         } }))
+      }
+      if (action === 'access' && request.method === 'GET') {
+        const participants = await room.listAccess(actor)
+        return participants ? Response.json(participants, { headers: { 'Cache-Control': 'no-store' } }) : failure('Owner access required', 403)
+      }
+      if (action === 'access' && request.method === 'PATCH') {
+        const { participantId, rule } = await readBody<{ participantId?: unknown; rule?: unknown }>(request)
+        if (typeof participantId !== 'string' || (rule !== 'link' && rule !== 'viewer' && rule !== 'blocked')) {
+          return failure('Choose a participant and a valid access rule', 400)
+        }
+        const result = await room.setAccess(actor, participantId, rule)
+        if (result === 'forbidden') return failure('Owner access required', 403)
+        if (result === 'unknown') return failure('Participant not found', 404)
+        return new Response(null, { status: 204 })
       }
       if (!action && request.method === 'PATCH') {
         const change = await readBody<{ title?: string; role?: string; signIn?: boolean; trashed?: boolean }>(request)
@@ -141,6 +158,7 @@ export class CollaborationRoom extends DurableObject<Env> {
   private boardDirty = false
   private info?: RoomInfo
   private grants: Record<string, string> = {}
+  private knownParticipants = new Map<string, KnownParticipant>()
   private clients = new Map<WebSocket, Client>()
   private dirty = new Map<WebSocket, number>()
   private timer?: ReturnType<typeof setTimeout>
@@ -151,6 +169,9 @@ export class CollaborationRoom extends DurableObject<Env> {
     ctx.blockConcurrencyWhile(async () => {
       this.info = await ctx.storage.get<RoomInfo>('info')
       this.grants = await ctx.storage.get<Record<string, string>>('grants') ?? {}
+      for (const [key, participant] of await ctx.storage.list<KnownParticipant>({ prefix: participantPrefix })) {
+        this.knownParticipants.set(key.slice(participantPrefix.length), participant)
+      }
       const snapshot = await ctx.storage.get<Uint8Array>('snapshot')
       const board = await ctx.storage.get<BoardObject[]>('board')
       for (const object of board ?? []) this.board.set(object.id, object)
@@ -187,16 +208,49 @@ export class CollaborationRoom extends DurableObject<Env> {
     if (!info || info.trashed) return null
     if (actor.id === info.owner) return 'owner'
     if (!info.share || (info.share.signIn && !actor.signedIn)) return null
-    return (token === info.share.token || this.grants[actor.id] === info.share.token) ? info.share.role : null
+    if (token !== info.share.token && this.grants[actor.id] !== info.share.token) return null
+    const rule = this.knownParticipants.get(actor.id)?.rule
+    if (rule === 'blocked') return null
+    return rule === 'viewer' ? 'viewer' : info.share.role
+  }
+
+  private rememberParticipant(actor: Actor) {
+    if (actor.id === this.info?.owner) return
+    const previous = this.knownParticipants.get(actor.id)
+    if (previous?.name === actor.name) return
+    const participant: KnownParticipant = { name: actor.name, signedIn: actor.signedIn, rule: previous?.rule ?? 'link' }
+    this.knownParticipants.set(actor.id, participant)
+    return this.ctx.storage.put(participantPrefix + actor.id, participant)
+  }
+
+  async listAccess(actor: Actor) {
+    if (actor.id !== this.info?.owner || this.info.trashed) return null
+    return Array.from(this.knownParticipants, ([id, participant]) => ({ id, ...participant }))
+  }
+
+  async setAccess(actor: Actor, id: string, rule: AccessRule) {
+    if (actor.id !== this.info?.owner || this.info.trashed) return 'forbidden'
+    const participant = this.knownParticipants.get(id)
+    if (!participant) return 'unknown'
+    if (participant.rule !== rule) {
+      const updated = { ...participant, rule }
+      this.knownParticipants.set(id, updated)
+      const stored = this.ctx.storage.put(participantPrefix + id, updated)
+      this.refreshClientAccess()
+      await stored
+    }
+    return 'updated'
   }
 
   async open(actor: Actor, token: string) {
     const role = this.roleFor(actor, token)
     if (!role || !this.info) return null
+    const remembered = this.rememberParticipant(actor)
     if (actor.signedIn && role !== 'owner' && token === this.info.share?.token && this.grants[actor.id] !== token) {
       this.grants[actor.id] = token
       await this.ctx.storage.put('grants', this.grants)
     }
+    await remembered
     const { owner: _owner, lastEditedById: _lastEditedById, share, ...info } = this.info
     return { ...info, role, share: role === 'owner' ? share : null }
   }
@@ -212,23 +266,32 @@ export class CollaborationRoom extends DurableObject<Env> {
     }
     if (change.trashed === true) this.info.trashed = true
     const stored = this.ctx.storage.put({ info: this.info, grants: this.grants })
+    this.refreshClientAccess()
+    await stored
+    await this.project()
+    return this.info.trashed ? { trashed: true } : this.open(actor, '')
+  }
+
+  private refreshClientAccess() {
     for (const [socket, client] of this.clients) {
       const role = this.roleFor(client.actor, client.token)
       if (socket.readyState !== WebSocket.OPEN) continue
-      if (!role) socket.close(4003, 'Access changed')
-      else if (role !== client.role) {
+      if (!role) {
+        this.clients.delete(socket)
+        socket.close(4003, 'Access changed')
+      } else if (role !== client.role) {
         const reset = client.editing && role === 'viewer'
         client.role = role
         client.editing = role !== 'viewer' && client.editing
         client.downgraded = reset || client.downgraded
         socket.send(JSON.stringify({ type: 'admitted', role, editing: client.editing, changed: true, reset, sequence: client.sequence }))
-        if (reset) socket.send(Y.encodeStateAsUpdate(this.document))
+        if (reset) {
+          socket.send(Y.encodeStateAsUpdate(this.document))
+          socket.send(JSON.stringify({ type: 'board-snapshot', objects: [...this.board.values()] }))
+        }
       }
     }
     this.broadcastPresence()
-    await stored
-    await this.project()
-    return this.info.trashed ? { trashed: true } : this.open(actor, '')
   }
 
   async fetch(request: Request) {
@@ -258,6 +321,8 @@ export class CollaborationRoom extends DurableObject<Env> {
     socket.addEventListener('close', remove)
     socket.addEventListener('error', remove)
     socket.addEventListener('message', event => this.receive(socket, client, event.data))
+    const remembered = this.rememberParticipant(actor)
+    if (remembered) this.ctx.waitUntil(remembered)
     socket.send(JSON.stringify({ type: 'admitted', role, editing, saved: !this.dirty.size && !this.saving }))
     socket.send(Y.encodeStateAsUpdate(this.document))
     socket.send(JSON.stringify({ type: 'board-snapshot', objects: [...this.board.values()] }))

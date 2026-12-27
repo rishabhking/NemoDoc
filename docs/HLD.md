@@ -45,7 +45,9 @@ The room's in-memory copy can help a joining browser catch up while it runs. **S
 
 Google returns an authorization code. The server exchanges it directly with Google, validates the identity claims and nonce, and issues an opaque session cookie. The allowed Google email may create documents. A guest session can only exercise permissions granted by a share link. The room checks access before sending the initial snapshot and checks current role and admission again before accepting each write.
 
-The local directory uses a SQLite-backed Durable Object to index documents and hold browser sessions. Each document has a separate SQLite-backed room. The directory returns up to 25 recent documents per request.
+The directory uses a SQLite-backed Durable Object to index documents and hold browser sessions. Each document has a separate SQLite-backed room. The directory searches titles before limiting results to 25 candidates in each section.
+
+The room is authoritative for document access. The directory indexes titles and Trash status, then the Worker checks remembered access in the room before returning **Shared with me** results. A document in Trash remains in storage and appears in the owner’s Trash list. The room denies fresh opens and closes existing sessions when the document is trashed.
 
 The browser numbers its updates for the lifetime of a socket. The room relays accepted edits immediately. About every five seconds while dirty, the room stores the Yjs checkpoint and edit metadata together, including board state when it changes. The `saved` message acknowledges the sequence covered by the completed write. The editor switches from **Saving** to **Saved** only after the acknowledgment covers its latest accepted local update. Rejoining reads the room’s current state, and a new runtime restores the latest checkpoint from storage.
 
@@ -56,6 +58,8 @@ The browser numbers its updates for the lifetime of a socket. The room relays ac
 | Viewer | Yes, through a valid grant | | |
 
 The join response sends an `admitted` message with the role and seat, followed by text and board snapshots. Each write carries a sequence number. `accepted` confirms that the room applied it, and `saved` confirms the persisted checkpoint. An editor-to-viewer change sends a fresh text snapshot so the viewer’s local copy contains the room’s accepted state. The room closes a socket when its read permission is revoked.
+
+An owner can restrict a known account or guest identity to Viewer or block it while the link still works for others. The rule is persisted in the document room and can only reduce what the current link allows. An editor-to-viewer transition releases the seat and sends authoritative text and board snapshots. Revocation closes that identity’s live connections with code `4003`, and the browser returns to an access screen. Other connections keep their existing access.
 
 Editor seats belong to active connections. The browser sends a heartbeat after joining and periodically while connected. The room removes closed and expired connections before assigning a seat. A seat request either upgrades the reader or returns a reason the seat is unavailable.
 

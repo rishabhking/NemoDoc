@@ -127,6 +127,9 @@ button, select { font: inherit; }
 .brand { text-decoration: none; }
 .document-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-block: 14px; }
 .document-actions form { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.participant-access { margin-block: 14px; }
+.participant-access li { margin-block: 8px; }
+.participant-access select { margin-inline-start: 8px; }
 .workspace input, .workspace form button, .document-actions button, .document-actions select {
   padding: 7px 10px;
   border: 1px solid var(--line);

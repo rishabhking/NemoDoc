@@ -33,6 +33,8 @@ function Layout({ status, children, wide = false }: { status: string; children: 
 type Actor = { name: string; signedIn: boolean; canCreate: boolean }
 type Doc = { id: string; title: string; role: string; share: { role: string; token: string; signIn: boolean } | null }
 type ListedDoc = { id: string; title: string; shared: number; trashed: number }
+type AccessRule = 'link' | 'viewer' | 'blocked'
+type KnownParticipant = { id: string; name: string; signedIn: boolean; rule: AccessRule }
 
 async function api<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const result = await fetch(path, { method, headers: body === undefined ? {} : { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) })
@@ -78,16 +80,35 @@ function Workspace() {
   }, [])
 
   useEffect(() => {
-    if (!actor) return
+    if (!actor || !id) return
     let current = true
-    if (id) api<Doc>(`/api/documents/${id}/open`, 'POST', { share: fragment }).then(result => {
+    api<Doc>(`/api/documents/${id}/open`, 'POST', { share: fragment }).then(result => {
       if (current) setDoc(result)
     }).catch(reason => {
       if (current) showError(reason)
     })
-    else api<ListedDoc[]>('/api/documents').then(setList).catch(showError)
     return () => { current = false }
   }, [actor, id, fragment])
+
+  useEffect(() => {
+    if (!actor || id) return
+    let request = 0
+    const refresh = () => {
+      const number = ++request
+      api<ListedDoc[]>('/api/documents?' + new URLSearchParams({ q: search })).then(documents => {
+        if (request === number) setList(documents)
+      }).catch(reason => {
+        if (request === number) showError(reason)
+      })
+    }
+    const timer = window.setTimeout(refresh, search ? 200 : 0)
+    window.addEventListener('focus', refresh)
+    return () => {
+      request++
+      window.clearTimeout(timer)
+      window.removeEventListener('focus', refresh)
+    }
+  }, [actor, id, search])
 
   async function create() {
     try {
@@ -125,15 +146,63 @@ function Workspace() {
         {actor.canCreate && <button onClick={create}>New document</button>}
         <button onClick={() => api('/api/session', 'DELETE').then(() => location.reload()).catch(showError)}>Sign out</button>
         {!actor.signedIn && <a href={signin} onClick={rememberDestination}>Sign in with Google</a>}
-        <input aria-label="Search by title" placeholder="Search by title" value={search} onChange={event => setSearch(event.target.value)} />
+        <input aria-label="Search by title" placeholder="Search by title" maxLength={100} value={search} onChange={event => setSearch(event.target.value)} />
       </div>
       {['Recent documents', 'Shared with me', 'Trash'].map((section, index) => <section key={section}>
         <h2>{section}</h2>
-        <ul>{list.filter(item => (item.trashed ? 2 : item.shared ? 1 : 0) === index &&
-          item.title.toLowerCase().includes(search.toLowerCase())).map(item => <li key={item.id}>{item.trashed ? item.title : <a href={'/?document=' + item.id}>{item.title}</a>}</li>)}</ul>
+        <ul>{list.filter(item => (item.trashed ? 2 : item.shared ? 1 : 0) === index).map(item => <li key={item.id}>
+          {item.trashed ? <>{item.title} <span>· In Trash</span></> : <a href={'/?document=' + item.id}>{item.title}</a>}
+        </li>)}</ul>
       </section>)}
     </>}
   </Layout>
+}
+
+function ParticipantAccess({ documentId }: { documentId: string }) {
+  const path = `/api/documents/${documentId}/access`
+  const [people, setPeople] = useState<KnownParticipant[] | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const [error, setError] = useState('')
+
+  async function update(change?: { participantId: string; rule: AccessRule }) {
+    setBusy(true)
+    setError('')
+    setMessage('')
+    try {
+      if (change) {
+        await api<void>(path, 'PATCH', change)
+        setPeople(current => current?.map(person => person.id === change.participantId ? { ...person, rule: change.rule } : person) ?? null)
+        setMessage('Participant access updated.')
+      } else {
+        setPeople(await api<KnownParticipant[]>(path))
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Participant access could not be loaded.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <details className="participant-access" onToggle={event => {
+    if (event.currentTarget.open && !busy) void update()
+  }}>
+    <summary>Manage participant access</summary>
+    <p>Set a restriction for someone who opened this document. Guest restrictions apply to their current browser identity.</p>
+    <button type="button" disabled={busy} onClick={() => void update()}>Refresh participants</button>
+    {message && <p role="status">{message}</p>}
+    {error && <p role="alert">{error}</p>}
+    {people?.length === 0 && <p>No participants have opened this document yet.</p>}
+    {people?.length ? <ul>{people.map(person => <li key={person.id}>
+      <label>{person.name} ({person.signedIn ? 'Google account' : 'guest'})
+        <select value={person.rule} disabled={busy} onChange={event => void update({ participantId: person.id, rule: event.target.value as AccessRule })}>
+          <option value="link">Follow link</option>
+          <option value="viewer">Viewer only</option>
+          <option value="blocked">Block access</option>
+        </select>
+      </label>
+    </li>)}</ul> : null}
+  </details>
 }
 
 function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; change: (value: object) => void; error: string }) {
@@ -151,6 +220,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
   const [sharing, setSharing] = useState(doc.share?.role ?? 'private')
   const [notice, setNotice] = useState('')
   const [requestingSeat, setRequestingSeat] = useState(false)
+  const [accessRevoked, setAccessRevoked] = useState(false)
   const socketRef = useRef<WebSocket | null>(null)
   const sendBoard = useRef<((command: BoardCommand) => void) | null>(null)
 
@@ -264,6 +334,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
           setRequestingSeat(false)
           setNotice(message.seatRequested ? 'Editor seat granted.' :
             message.changed && !editing && message.role === 'viewer' ? 'Your access changed. You’re viewing read-only.' :
+            message.changed && !editing ? 'Your access changed. Request an editor seat to start editing.' :
             !editing && message.role !== 'viewer' ? 'All five editor seats are in use. You’re viewing read-only.' : '')
           if (!editing && initialized) setStatus('Read-only')
           showSaveStatus()
@@ -278,7 +349,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
           setRequestingSeat(false)
           setNotice(message.reason === 'full'
             ? 'All five editor seats are still occupied. Close an editing tab or try again when someone leaves.'
-            : 'This link gives you viewer access.')
+            : 'Your current access allows viewing only.')
         }
         if (message.type === 'capacity') setNotice('This room already has 15 live sessions.')
       }
@@ -290,7 +361,11 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         setParticipants([])
         setPendingBoard([])
         setStatus(event.code === 4003 ? 'Access changed' : 'Disconnected')
-        if (event.code === 4003) setNotice('Your access changed. Reopen the document to check your permissions.')
+        if (event.code === 4003) {
+          setAccessRevoked(true)
+          setDocument(null)
+          setBoard(null)
+        }
         if (event.code === 4010) setNotice('Your editing connection expired. Refresh the page to rejoin.')
       }
       return () => {
@@ -306,6 +381,12 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       }
     }
   }, [doc.id, token])
+
+  if (accessRevoked) return <Layout status="Access changed">
+    <h1>Document unavailable</h1>
+    <p>Your access changed and the live document was closed.</p>
+    <a href="/">Back to documents</a>
+  </Layout>
 
   return <Layout status={status} wide={view !== 'Document'}>
     <h1>{doc.title}</h1>
@@ -331,6 +412,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       {doc.share && <input readOnly aria-label="Share link" value={location.origin + '/?document=' + doc.id + '#share=' + doc.share.token} />}
       <button onClick={() => { if (confirm('Move this document to Trash?')) change({ trashed: true }) }}>Move to Trash</button>
     </div>}
+    {doc.role === 'owner' && <ParticipantAccess documentId={doc.id} />}
     {!editable && role !== 'viewer' && status === 'Read-only' && <button type="button" disabled={requestingSeat} onClick={() => {
       const socket = socketRef.current
       if (socket?.readyState !== WebSocket.OPEN) {

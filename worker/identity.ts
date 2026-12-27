@@ -38,10 +38,17 @@ export class Directory extends DurableObject<GoogleSettings> {
     this.sql.exec('INSERT OR IGNORE INTO joined VALUES (?, ?)', actor, document)
   }
 
-  async list(actor: string) {
+  async list(actor: string, query: string) {
     return this.sql.exec<{ id: string; title: string; shared: number; trashed: number }>(
-      'SELECT id, title, owner <> ? AS shared, trashed FROM documents WHERE owner = ? OR (trashed = 0 AND id IN (SELECT document FROM joined WHERE actor = ?)) ORDER BY touched DESC LIMIT 25',
-      actor, actor, actor,
+      `WITH matching AS (
+         SELECT id, title, owner <> ? AS shared, trashed, touched FROM documents
+         WHERE (owner = ? OR (trashed = 0 AND id IN (SELECT document FROM joined WHERE actor = ?)))
+           AND instr(lower(title), lower(?)) > 0
+       ), ranked AS (
+         SELECT *, row_number() OVER (PARTITION BY shared, trashed ORDER BY touched DESC, id) AS position FROM matching
+       )
+       SELECT id, title, shared, trashed FROM ranked WHERE position <= 25 ORDER BY touched DESC, id`,
+      actor, actor, actor, query,
     ).toArray()
   }
 }
