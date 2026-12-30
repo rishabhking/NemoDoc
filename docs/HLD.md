@@ -67,7 +67,9 @@ For local Google sign-in, register `http://127.0.0.1:5173/api/auth/google/callba
 
 ## Shared whiteboard
 
-The document room owns one whiteboard. The board uses a common SVG coordinate system in Split view and Full board. Strokes keep relative points and an origin, so moving one changes its position without rewriting the points. The room assigns object IDs on creation. Older text-only rooms open with an empty board and keep their saved text.
+One document room owns up to three named boards. A board ID routes commands to an ordered object collection. The room assigns object IDs on creation and checks the board limit and document-wide object limit before accepting edits. A legacy room exposes its existing drawing under Board 1 and writes the multi-board format at its next board checkpoint.
+
+Split view and Full board use SVG world coordinates. The local camera changes the SVG view box. Pointer events invert the screen transform before creating or moving a mark. Strokes store relative points and an origin, and resizing scales the points within their bounds. PNG and SVG use the same shapes and a view box fitted to the committed content. PNG export caps each raster dimension at 4,096 pixels.
 
 ```mermaid
 sequenceDiagram
@@ -76,7 +78,7 @@ sequenceDiagram
     participant B as Other participant
     participant S as SQLite
     A->>A: Preview the pointer gesture locally
-    A->>R: Send completed board command with sequence number
+    A->>R: Send completed board command with board ID and sequence
     R->>R: Check access, seat, and command
     R-->>A: Broadcast committed board change
     R-->>B: Broadcast the same change
@@ -86,7 +88,9 @@ sequenceDiagram
     R-->>A: Acknowledge saved sequence
 ```
 
-Text updates remain binary Yjs frames. Board commands and room presence use JSON messages on the same connection. Board moves update supplied position properties in server acceptance order. An erase removes the object ID, so later moves cannot recreate it. Viewers receive snapshots and committed changes, and mutation requires an editor seat. The browser previews the gesture locally and keeps the submitted result visible until the room confirms or rejects the command.
+Text updates remain binary Yjs frames. Board moves update supplied position properties in server acceptance order. An erase removes the object ID, so later moves cannot recreate it. Viewers receive snapshots and committed changes, and mutation requires an editor seat. The browser keeps a submitted drawing visible until the room confirms or rejects it. Touch-first clients join as observers and use no editor seat.
+
+The room routes temporary pointer and caret messages to clients viewing the same board or the text editor. Pointers carry board-world coordinates and a tool name. Text carets and selections carry relative Yjs positions. Presence has its own per-connection and room rate limits and expires after inactivity. It uses no edit sequence or SQLite writes.
 
 ## Rich text, pagination, and review
 

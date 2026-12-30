@@ -5,7 +5,7 @@ import type { Actor } from './identity'
 type Message = { author: string; text: string; mention?: { id: string; name: string } }
 export type StoredThread = Omit<ReviewThread, 'messages'> & { messages: Message[] }
 
-function relative(value: unknown): value is RelativePosition {
+export function relative(value: unknown): value is RelativePosition {
   if (!value || typeof value !== 'object') return false
   const position = value as Record<string, unknown>
   const identifier = (id: unknown) => {

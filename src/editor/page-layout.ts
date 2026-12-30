@@ -10,7 +10,7 @@ function textLines(view: EditorView, element: HTMLElement, origin: number, block
   const document = element.ownerDocument
   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
-      if (node instanceof HTMLElement && node.classList.contains('page-spacer')) return NodeFilter.FILTER_REJECT
+      if (node instanceof HTMLElement && (node.classList.contains('page-spacer') || node.classList.contains('peer-text-caret'))) return NodeFilter.FILTER_REJECT
       if (node instanceof Text && node.length) return NodeFilter.FILTER_ACCEPT
       if (node instanceof HTMLBRElement && !node.classList.contains('ProseMirror-trailingBreak')) return NodeFilter.FILTER_ACCEPT
       return NodeFilter.FILTER_SKIP

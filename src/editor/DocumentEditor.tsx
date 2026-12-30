@@ -13,6 +13,8 @@ import { InlineImage, type ImageAccess } from './images'
 import { PageBreak, Pagination } from './pagination'
 import { ReviewPanel, type ReviewAccess } from './ReviewPanel'
 import { SearchPanel } from './SearchPanel'
+import { localTextPosition, showTextPeers, TextPresence } from './text-presence'
+import type { PeerActivity, TextPosition } from '../presence-model'
 
 const preserveSelection = (event: React.MouseEvent<HTMLButtonElement>) => event.preventDefault()
 const table: JSONContent = {
@@ -56,8 +58,9 @@ function setBlockStyle(editor: Editor, name: string, value: string) {
   chain.run()
 }
 
-export function DocumentEditor({ document, editable = true, title = 'Sample document', images, review }: {
+export function DocumentEditor({ document, editable = true, title = 'Sample document', images, review, peers, onTextActivity }: {
   document: Doc; editable?: boolean; title?: string; images?: ImageAccess; review?: ReviewAccess
+  peers?: PeerActivity[]; onTextActivity?: (position: TextPosition | null) => void
 }) {
   const [mode, setMode] = useState(() => preference('nemodoc-page-mode') === 'paged' ? 'paged' : 'continuous')
   const [paper, setPaper] = useState(() => preference('nemodoc-paper') === 'letter' ? 'letter' : 'a4')
@@ -71,7 +74,7 @@ export function DocumentEditor({ document, editable = true, title = 'Sample docu
     extensions: [
       StarterKit.configure({ undoRedo: false, heading: { levels: [1, 2, 3] }, link: { openOnClick: false } }),
       Collaboration.configure({ document, field: documentField }),
-      PageBreak, Pagination, TextFormatting, BlockFormatting, TaskList, TaskItem.configure({ nested: true }),
+      PageBreak, Pagination, TextPresence, TextFormatting, BlockFormatting, TaskList, TaskItem.configure({ nested: true }),
       ...tableExtensions, InlineImage.configure({ load: images?.load }),
     ],
     editorProps: {
@@ -80,6 +83,23 @@ export function DocumentEditor({ document, editable = true, title = 'Sample docu
     },
   }, [document])
   useEffect(() => { editor?.setEditable(editable) }, [editor, editable])
+  const publishText = useRef(onTextActivity)
+  const textActivityEnabled = Boolean(onTextActivity)
+  publishText.current = onTextActivity
+  useEffect(() => {
+    if (!editor || !textActivityEnabled) return
+    const update = () => { if (editor.isFocused) publishText.current?.(localTextPosition(editor)) }
+    const clear = () => publishText.current?.(null)
+    editor.on('selectionUpdate', update).on('focus', update).on('blur', clear)
+    const timer = window.setInterval(update, 4000)
+    return () => {
+      editor.off('selectionUpdate', update).off('focus', update).off('blur', clear)
+      window.clearInterval(timer)
+    }
+  }, [editor, textActivityEnabled])
+  useEffect(() => {
+    if (editor && peers) showTextPeers(editor, peers)
+  }, [editor, peers])
 
   const state = useEditorState({
     editor,

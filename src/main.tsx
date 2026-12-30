@@ -3,28 +3,46 @@ import { createRoot } from 'react-dom/client'
 import * as encoding from 'lib0/encoding'
 import * as Y from 'yjs'
 import { Whiteboard } from './Whiteboard'
-import type { BoardChange, BoardCommand, BoardObject, Participant, PendingBoardEdit } from './board-model'
+import { applyBoardChange, firstBoardId, maxBoards, type Board, type BoardChange, type BoardEdit, type Participant, type PendingBoardEdit } from './board-model'
 import { createDemoDocument, isLoopback } from './demo'
 import { DocumentEditor } from './editor/DocumentEditor'
 import type { ReviewCommand, ReviewThread } from './editor/review-model'
 import { createImageCache, type ImageReference } from './editor/images'
+import { activityInScope, type Activity, type PeerActivity, type PresenceScope } from './presence-model'
 import './styles.css'
 
 const workspaceEnabled = import.meta.env.MODE === 'shared' || (import.meta.env.DEV && isLoopback(window.location.hostname))
 
 function App() {
-  return workspaceEnabled && !new URLSearchParams(location.search).has('sample') ? <Workspace /> : <Sample />
+  const [viewOnly, setViewOnly] = useState(() => matchMedia('(pointer: coarse) and (hover: none)').matches)
+  useEffect(() => {
+    const mobile = matchMedia('(pointer: coarse) and (hover: none)')
+    const update = () => setViewOnly(mobile.matches)
+    mobile.addEventListener('change', update)
+    return () => mobile.removeEventListener('change', update)
+  }, [])
+  return workspaceEnabled && !new URLSearchParams(location.search).has('sample') ? <Workspace viewOnly={viewOnly} /> : <Sample viewOnly={viewOnly} />
 }
 
-function Sample() {
+function Sample({ viewOnly }: { viewOnly: boolean }) {
   const [document] = useState(createDemoDocument)
-  return <Layout status="Local sample"><h1>Sample document</h1><p>Try the editor in this tab. Changes reset when you reload.</p><DocumentEditor document={document} /></Layout>
+  return <Layout status="Local sample"><h1>Sample document</h1>{!viewOnly && <p>Try the editor in this tab. Changes reset when you reload.</p>}<DocumentEditor document={document} editable={!viewOnly} /></Layout>
 }
 
 function Layout({ status, children, wide = false }: { status: string; children: React.ReactNode; wide?: boolean }) {
+  const [dark, setDark] = useState(() => {
+    try { return localStorage.getItem('nemodoc-theme') === 'dark' } catch { return false }
+  })
+  useEffect(() => { window.document.documentElement.dataset.theme = dark ? 'dark' : 'light' }, [dark])
   return <div className="workspace">
     <header className="masthead"><a className="brand" href="/"><span className="brand-mark" aria-hidden="true">N</span>NemoDoc</a>
-      <div className="connection" role="status">{status}</div>
+      <div className="header-actions">
+        <button type="button" onClick={() => {
+          setDark(!dark)
+          try { localStorage.setItem('nemodoc-theme', dark ? 'light' : 'dark') } catch { /* Browser storage is optional. */ }
+        }}>{dark ? 'Light mode' : 'Dark mode'}</button>
+        <div className="connection" role="status">{status}</div>
+      </div>
     </header>
     <main className={wide ? 'document-area document-area-wide' : 'document-area'}>{children}</main>
   </div>
@@ -46,7 +64,7 @@ function shareFromAddress() {
   return new URLSearchParams(location.hash.slice(1)).get('share') ?? ''
 }
 
-function Workspace() {
+function Workspace({ viewOnly }: { viewOnly: boolean }) {
   const id = new URLSearchParams(location.search).get('document')
   const [fragment, setFragment] = useState(shareFromAddress)
   const [actor, setActor] = useState<Actor | null>(null)
@@ -125,7 +143,7 @@ function Workspace() {
     } catch (reason) { showError(reason) }
   }
 
-  if (doc) return <LiveDocument doc={doc} token={fragment} change={change} error={error} />
+  if (doc) return <LiveDocument doc={doc} token={fragment} change={change} error={error} viewOnly={viewOnly} />
 
   return <Layout status={actor?.name ?? 'Private workspace'}>
     <h1>{id ? 'Open shared document' : 'Your documents'}</h1>
@@ -143,7 +161,7 @@ function Workspace() {
     </form>}
     {actor && !id && <>
       <div className="document-actions">
-        {actor.canCreate && <button onClick={create}>New document</button>}
+        {actor.canCreate && !viewOnly && <button onClick={create}>New document</button>}
         <button onClick={() => api('/api/session', 'DELETE').then(() => location.reload()).catch(showError)}>Sign out</button>
         {!actor.signedIn && <a href={signin} onClick={rememberDestination}>Sign in with Google</a>}
         <input aria-label="Search by title" placeholder="Search by title" maxLength={100} value={search} onChange={event => setSearch(event.target.value)} />
@@ -205,12 +223,15 @@ function ParticipantAccess({ documentId }: { documentId: string }) {
   </details>
 }
 
-function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; change: (value: object) => void; error: string }) {
+function LiveDocument({ doc, token, change, error, viewOnly }: { doc: Doc; token: string; change: (value: object) => void; error: string; viewOnly: boolean }) {
   const [document, setDocument] = useState<Y.Doc | null>(null)
-  const [board, setBoard] = useState<BoardObject[] | null>(null)
+  const [boards, setBoards] = useState<Board[]>([])
+  const [boardId, setBoardId] = useState(firstBoardId)
+  const [boardName, setBoardName] = useState('')
   const [pendingBoard, setPendingBoard] = useState<PendingBoardEdit[]>([])
   const [boardNotice, setBoardNotice] = useState('')
   const [participants, setParticipants] = useState<Participant[]>([])
+  const [activities, setActivities] = useState<Record<string, { activity: Activity; expires: number }>>({})
   const [threads, setThreads] = useState<ReviewThread[]>([])
   const [reviewError, setReviewError] = useState('')
   const [view, setView] = useState<'Document' | 'Split view' | 'Full board'>('Split view')
@@ -225,8 +246,31 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
   const [accessRevoked, setAccessRevoked] = useState(false)
   const socketRef = useRef<WebSocket | null>(null)
   const connectionId = useRef('')
-  const sendBoard = useRef<((command: BoardCommand) => void) | null>(null)
+  const sendBoard = useRef<((boardId: string, command: BoardEdit) => void) | null>(null)
+  const board = boards.find(item => item.id === boardId) ?? boards[0]
   const sendReview = useRef<((command: ReviewCommand) => boolean) | null>(null)
+  const sendActivity = useRef<((activity: Activity | null) => void) | null>(null)
+  const scope = useRef<PresenceScope>({ text: true, boardId: firstBoardId })
+
+  useEffect(() => {
+    scope.current = { text: view !== 'Full board', boardId: view !== 'Document' ? board?.id : undefined }
+    const socket = socketRef.current
+    if (socket?.readyState === WebSocket.OPEN) socket.send('p:' + JSON.stringify({ scope: scope.current }))
+    setActivities(previous => Object.fromEntries(Object.entries(previous).filter(([, item]) => activityInScope(item.activity, scope.current))))
+  }, [view, board?.id])
+  useEffect(() => {
+    const timer = window.setInterval(() => setActivities(previous => {
+      const entries = Object.entries(previous)
+      const active = entries.filter(([, item]) => item.expires > Date.now())
+      return active.length === entries.length ? previous : Object.fromEntries(active)
+    }), 1200)
+    return () => window.clearInterval(timer)
+  }, [])
+  const peerActivity = useMemo(() => participants.flatMap(({ id, name }): PeerActivity[] => {
+    const item = activities[id]
+    return item ? [{ id, name, ...item }] : []
+  }), [participants, activities])
+  const textPeers = useMemo(() => peerActivity.filter(peer => peer.activity.surface === 'text'), [peerActivity])
 
   const imagePath = `/api/documents/${doc.id}/images`
   const imageCache = useMemo(() => createImageCache(imagePath, token), [imagePath, token])
@@ -256,11 +300,17 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       let shared = new Y.Doc()
       const address = new URL(`/api/documents/${doc.id}/socket`, location.href)
       address.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
-      const socket = new WebSocket(address, token ? ['nemodoc', 'share.' + token] : ['nemodoc'])
+      const protocols = ['nemodoc']
+      if (token) protocols.push('share.' + token)
+      if (viewOnly) protocols.push('observe')
+      const socket = new WebSocket(address, protocols)
       socketRef.current = socket
       socket.binaryType = 'arraybuffer'
       const heartbeat = () => {
-        if (socket.readyState === WebSocket.OPEN) socket.send('heartbeat')
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send('heartbeat')
+          socket.send('p:' + JSON.stringify({ scope: scope.current }))
+        }
       }
       socket.onopen = heartbeat
       const heartbeatTimer = window.setInterval(heartbeat, 15000)
@@ -271,6 +321,22 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       let initialized = false
       let checkpointed = false
       const unsaved = new Set<number>()
+      let activityTimer: number | undefined
+      let latestActivity: Activity | null = null
+      let lastActivity = 0
+      function publishActivity() {
+        activityTimer = undefined
+        if (socket.readyState !== WebSocket.OPEN || (latestActivity && !activityInScope(latestActivity, scope.current))) return
+        lastActivity = performance.now()
+        socket.send('p:' + JSON.stringify({ activity: latestActivity }))
+      }
+      sendActivity.current = activity => {
+        latestActivity = activity
+        if (activityTimer !== undefined) return
+        const wait = 165 - (performance.now() - lastActivity)
+        if (wait <= 0) publishActivity()
+        else activityTimer = window.setTimeout(publishActivity, wait)
+      }
 
       function nextEdit() {
         unsaved.add(++sequence)
@@ -282,15 +348,15 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         if (editing && initialized) setStatus(unsaved.size ? 'Saving' : checkpointed ? 'Saved' : 'Live')
       }
 
-      sendBoard.current = command => {
+      sendBoard.current = (target, command) => {
         if (!editing || !initialized || socket.readyState !== WebSocket.OPEN) {
           setBoardNotice('The connection is unavailable. Reopen the document before drawing again.')
           return
         }
         setBoardNotice('')
         const number = nextEdit()
-        setPendingBoard(pending => [...pending, { sequence: number, command }])
-        socket.send(JSON.stringify({ type: 'board-command', sequence: number, command }))
+        if (command.action !== 'create-board') setPendingBoard(pending => [...pending, { sequence: number, boardId: target, command }])
+        socket.send(JSON.stringify({ type: 'board-command', boardId: target, sequence: number, command }))
       }
 
       sendReview.current = command => {
@@ -324,7 +390,23 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         }
         const message = JSON.parse(event.data)
         if (message.type === 'presence') setParticipants(message.participants)
-        if (message.type === 'board-snapshot') setBoard(message.objects)
+        if (message.type === 'activity') setActivities(previous => {
+          if (message.activity && activityInScope(message.activity, scope.current)) {
+            return { ...previous, [message.id]: { activity: message.activity, expires: Date.now() + 8000 } }
+          }
+          if (!previous[message.id]) return previous
+          const active = { ...previous }
+          delete active[message.id]
+          return active
+        })
+        if (message.type === 'board-snapshot') setBoards(message.boards)
+        if (message.type === 'board-created') {
+          setBoards(previous => [...previous, message.board])
+          if (message.sequence !== undefined) {
+            setBoardId(message.board.id)
+            setBoardName('')
+          }
+        }
         if (message.type === 'review-snapshot') setThreads(message.threads)
         if (message.type === 'review-change') {
           const thread: ReviewThread = message.thread
@@ -339,17 +421,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         if (message.type === 'board-change') {
           const update: BoardChange = message.change
           if (message.sequence !== undefined) setPendingBoard(pending => pending.filter(edit => edit.sequence !== message.sequence))
-          setBoard(previous => {
-            const objects = previous ?? []
-            if (update.action === 'erase') return objects.filter(object => object.id !== update.id)
-            if (update.action === 'erase-many') {
-              const erased = new Set(update.ids)
-              return objects.filter(object => !erased.has(object.id))
-            }
-            return objects.some(object => object.id === update.object.id)
-              ? objects.map(object => object.id === update.object.id ? update.object : object)
-              : [...objects, update.object]
-          })
+          setBoards(previous => previous.map(item => item.id === message.boardId ? { ...item, objects: applyBoardChange(item.objects, update) } : item))
         }
         if (message.type === 'board-rejected') {
           unsaved.delete(message.sequence)
@@ -373,7 +445,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
           setRole(message.role)
           setEditable(editing)
           setRequestingSeat(false)
-          setNotice(message.seatRequested ? 'Editor seat granted.' :
+          setNotice(viewOnly ? 'Read-only on this device.' : message.seatRequested ? 'Editor seat granted.' :
             message.changed && !editing && message.role === 'viewer' ? 'Your access changed. You’re viewing read-only.' :
             message.changed && !editing ? 'Your access changed. Request an editor seat to start editing.' :
             !editing && message.role !== 'viewer' ? 'All five editor seats are in use. You’re viewing read-only.' : '')
@@ -396,23 +468,26 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       }
       socket.onclose = event => {
         window.clearInterval(heartbeatTimer)
+        window.clearTimeout(activityTimer)
         setRequestingSeat(false)
         editing = false
         connectionId.current = ''
         setEditable(false)
         setParticipants([])
+        setActivities({})
         setPendingBoard([])
         setStatus(event.code === 4003 ? 'Access changed' : 'Disconnected')
         if (event.code === 4003) {
           imageCache.clear()
           setAccessRevoked(true)
           setDocument(null)
-          setBoard(null)
+          setBoards([])
         }
         if (event.code === 4010) setNotice('Your editing connection expired. Refresh the page to rejoin.')
       }
       return () => {
         window.clearInterval(heartbeatTimer)
+        window.clearTimeout(activityTimer)
         window.removeEventListener('pagehide', leave)
         socket.onopen = null
         socket.onmessage = null
@@ -422,10 +497,11 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         socketRef.current = null
         sendBoard.current = null
         sendReview.current = null
+        sendActivity.current = null
         connectionId.current = ''
       }
     }
-  }, [doc.id, token, imageCache])
+  }, [doc.id, token, imageCache, viewOnly])
 
   if (accessRevoked) return <Layout status="Access changed">
     <h1>Document unavailable</h1>
@@ -437,7 +513,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
     <h1>{doc.title}</h1>
     <p role="status">{notice}</p>
     {error && <p role="alert">{error}</p>}
-    {doc.role === 'owner' && <div className="document-actions">
+    {doc.role === 'owner' && !viewOnly && <div className="document-actions">
       <form onSubmit={event => { event.preventDefault(); change({ title }) }}>
         <input aria-label="Document title" value={title} onChange={event => setTitle(event.target.value)} maxLength={100} />
         <button>Rename</button>
@@ -457,8 +533,8 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       {doc.share && <input readOnly aria-label="Share link" value={location.origin + '/?document=' + doc.id + '#share=' + doc.share.token} />}
       <button onClick={() => { if (confirm('Move this document to Trash?')) change({ trashed: true }) }}>Move to Trash</button>
     </div>}
-    {doc.role === 'owner' && <ParticipantAccess documentId={doc.id} />}
-    {!editable && role !== 'viewer' && status === 'Read-only' && <button type="button" disabled={requestingSeat} onClick={() => {
+    {doc.role === 'owner' && !viewOnly && <ParticipantAccess documentId={doc.id} />}
+    {!viewOnly && !editable && role !== 'viewer' && status === 'Read-only' && <button type="button" disabled={requestingSeat} onClick={() => {
       const socket = socketRef.current
       if (socket?.readyState !== WebSocket.OPEN) {
         setNotice('Refresh the page to reconnect before requesting a seat.')
@@ -476,11 +552,31 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
           aria-pressed={view === option} onClick={() => setView(option)}>{option}</button>)}
       </div>
       <div className={view === 'Split view' ? 'room-panels room-panels-split' : 'room-panels'}>
-        <div hidden={view === 'Full board'}><DocumentEditor document={document} editable={editable} title={doc.title} images={imageAccess}
+        <div hidden={view === 'Full board'}><DocumentEditor document={document} editable={editable && !viewOnly} title={doc.title} images={imageAccess}
+          peers={textPeers} onTextActivity={view !== 'Full board' ? position => sendActivity.current?.(position ? { surface: 'text', position } : null) : undefined}
           review={{ threads, participants, error: reviewError, send: command => sendReview.current?.(command) ?? false }} /></div>
         <div hidden={view === 'Document'}>
           {boardNotice && <p role="status">{boardNotice}</p>}
-          {board && <Whiteboard objects={board} pending={pendingBoard} editable={editable} onCommand={command => sendBoard.current?.(command)} />}
+          {board && <>
+            <div className="toolbar" role="group" aria-label="Boards">
+              <select aria-label="Active board" value={board.id} onChange={event => { setBoardId(event.target.value); setBoardNotice('') }}>
+                {boards.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select>
+              {editable && !viewOnly && boards.length < maxBoards && <form onSubmit={event => {
+                event.preventDefault()
+                if (boardName.trim()) sendBoard.current?.(board.id, { action: 'create-board', name: boardName })
+              }}>
+                <input aria-label="Board name" value={boardName} maxLength={48} onChange={event => setBoardName(event.target.value)} placeholder="Board name" required />
+                <button>Add board</button>
+              </form>}
+              {boards.length === maxBoards && <span>Board limit reached (3 of 3)</span>}
+            </div>
+            <Whiteboard key={board.id} name={board.name} objects={board.objects} pending={pendingBoard.filter(edit => edit.boardId === board.id)} editable={editable && !viewOnly}
+              peers={peerActivity.flatMap(({ id, name, activity }) => activity.surface === 'board' && activity.boardId === board.id
+                ? [{ id, name, point: activity.point, tool: activity.tool }] : [])}
+              onPointer={view !== 'Document' ? pointer => sendActivity.current?.(pointer ? { surface: 'board', boardId: board.id, ...pointer } : null) : undefined}
+              onCommand={command => sendBoard.current?.(board.id, command)} />
+          </>}
         </div>
       </div>
     </> : <p>Waiting for room access.</p>}

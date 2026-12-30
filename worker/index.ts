@@ -3,10 +3,11 @@ import * as Y from 'yjs'
 import * as encoding from 'lib0/encoding'
 import * as decoding from 'lib0/decoding'
 import { createDemoDocument } from '../src/demo'
-import type { BoardObject } from '../src/board-model'
-import { applyBoardCommand } from './board-commands'
+import { firstBoardId, maxBoardCoordinate, maxBoards, type Board, type BoardObject } from '../src/board-model'
+import { activityInScope, type Activity, type PresenceScope } from '../src/presence-model'
+import { applyBoardCommand, boardObjects } from './board-commands'
 import { imageUploadTimeout, readImage } from './images'
-import { applyReview, reviewFor, type StoredThread } from './reviews'
+import { applyReview, relative, reviewFor, type StoredThread } from './reviews'
 import { TokenBucket } from './rate-limit'
 import { Directory, cookie, googleStart, googleCallback, sessionCookie, type Actor, type DocumentInfo, type GoogleSettings } from './identity'
 
@@ -21,7 +22,7 @@ type Role = 'owner' | 'editor' | 'viewer'
 type AccessRule = 'link' | 'viewer' | 'blocked'
 type KnownParticipant = Pick<Actor, 'name' | 'signedIn'> & { rule: AccessRule }
 type RoomInfo = DocumentInfo & { owner: string; trashed: boolean; share: { token: string; role: 'editor' | 'viewer'; signIn: boolean } | null }
-type Client = { id: string; actor: Actor; token: string; role: Role; editing: boolean; downgraded?: boolean; sequence: number; tokens: number; refill: number; expires: number }
+type Client = { id: string; actor: Actor; token: string; role: Role; editing: boolean; observe: boolean; downgraded?: boolean; sequence: number; tokens: number; refill: number; expires: number; scope: PresenceScope; activity?: Activity; activityAt?: number }
 const joinTimeout = 8000
 const idleTimeout = 90000
 const editorLimit = 5
@@ -150,6 +151,7 @@ export default {
         if (!protocols.includes('nemodoc')) return failure('Unsupported protocol', 400)
         return room.fetch(new Request(url, { headers: {
           Upgrade: 'websocket', 'X-Nemo-Actor': JSON.stringify(actor), 'X-Nemo-Share': protocols.find(value => value.startsWith('share.'))?.slice(6) ?? '',
+          'X-Nemo-Observe': protocols.includes('observe') ? '1' : '0',
         } }))
       }
       if (action === 'access' && request.method === 'GET') {
@@ -181,7 +183,7 @@ export default {
 
 export class CollaborationRoom extends DurableObject<Env> {
   private document = createDemoDocument()
-  private board = new Map<string, BoardObject>()
+  private boards = new Map<string, { name: string; state: ReturnType<typeof boardObjects> }>()
   private boardDirty = false
   private reviews = new Map<string, StoredThread>()
   private reviewsDirty = false
@@ -191,6 +193,8 @@ export class CollaborationRoom extends DurableObject<Env> {
   private roomImageUploads = new TokenBucket(6, 3_000)
   private activeUploads = new Map<string, { actor: string; expiry: number }>()
   private reviewWrites = new TokenBucket(5, 3_000)
+  private presenceUpdates = new TokenBucket(5, 160)
+  private roomPresenceUpdates = new TokenBucket(36, 28)
   private info?: RoomInfo
   private grants: Record<string, string> = {}
   private knownParticipants = new Map<string, KnownParticipant>()
@@ -208,8 +212,10 @@ export class CollaborationRoom extends DurableObject<Env> {
         this.knownParticipants.set(key.slice(participantPrefix.length), participant)
       }
       const snapshot = await ctx.storage.get<Uint8Array>('snapshot')
-      const board = await ctx.storage.get<BoardObject[]>('board')
-      for (const object of board ?? []) this.board.set(object.id, object)
+      const boards = await ctx.storage.get<Board[]>('boards') ?? [
+        { id: firstBoardId, name: 'Board 1', objects: await ctx.storage.get<BoardObject[]>('board') ?? [] },
+      ]
+      for (const { id, name, objects } of boards) this.boards.set(id, { name, state: boardObjects(objects) })
       for (const thread of await ctx.storage.get<StoredThread[]>('reviews') ?? []) this.reviews.set(thread.id, thread)
       if (snapshot) {
         this.document.destroy()
@@ -366,7 +372,7 @@ export class CollaborationRoom extends DurableObject<Env> {
         socket.send(JSON.stringify({ type: 'admitted', role, editing: client.editing, changed: true, reset, sequence: client.sequence }))
         if (reset) {
           socket.send(Y.encodeStateAsUpdate(this.document))
-          socket.send(JSON.stringify({ type: 'board-snapshot', objects: [...this.board.values()] }))
+          socket.send(JSON.stringify({ type: 'board-snapshot', boards: this.boardSnapshot() }))
         }
       }
     }
@@ -387,12 +393,14 @@ export class CollaborationRoom extends DurableObject<Env> {
       return new Response(null, { status: 101, webSocket: remote, headers: { 'Sec-WebSocket-Protocol': 'nemodoc' } })
     }
 
-    const editing = role !== 'viewer' && this.editorCount() < editorLimit
+    const observe = request.headers.get('X-Nemo-Observe') === '1'
+    const editing = !observe && role !== 'viewer' && this.editorCount() < editorLimit
     const { 0: remote, 1: socket } = new WebSocketPair()
     socket.binaryType = 'arraybuffer'
     socket.accept()
     const now = Date.now()
-    const client: Client = { id: crypto.randomUUID(), actor, token, role, editing, sequence: 0, tokens: 40, refill: now, expires: now + joinTimeout }
+    const client: Client = { id: crypto.randomUUID(), actor, token, role, editing, observe, sequence: 0, tokens: 40, refill: now,
+      expires: now + joinTimeout, scope: { text: false } }
     this.clients.set(socket, client)
     const remove = () => {
       if (this.clients.delete(socket)) this.broadcastPresence()
@@ -404,7 +412,7 @@ export class CollaborationRoom extends DurableObject<Env> {
     if (remembered) this.ctx.waitUntil(remembered)
     socket.send(JSON.stringify({ type: 'admitted', role, editing, connection: client.id, saved: !this.dirty.size && !this.saving }))
     socket.send(Y.encodeStateAsUpdate(this.document))
-    socket.send(JSON.stringify({ type: 'board-snapshot', objects: [...this.board.values()] }))
+    socket.send(JSON.stringify({ type: 'board-snapshot', boards: this.boardSnapshot() }))
     socket.send(JSON.stringify({ type: 'review-snapshot', threads: [...this.reviews.values()].map(thread => reviewFor(thread, actor)) }))
     this.broadcastPresence()
     return new Response(null, { status: 101, webSocket: remote, headers: { 'Sec-WebSocket-Protocol': 'nemodoc' } })
@@ -419,6 +427,10 @@ export class CollaborationRoom extends DurableObject<Env> {
       if (socket.readyState === WebSocket.OPEN) socket.close(4010, 'Room connection expired')
     }
     if (this.clients.size !== count) this.broadcastPresence()
+  }
+
+  private boardSnapshot(): Board[] {
+    return Array.from(this.boards, ([id, { name, state }]) => ({ id, name, objects: [...state.objects.values()] }))
   }
 
   private editorCount() {
@@ -449,6 +461,48 @@ export class CollaborationRoom extends DurableObject<Env> {
     if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'accepted', sequence }))
   }
 
+  private receivePresence(socket: WebSocket, client: Client, data: string, now: number) {
+    if (data.length > 1800 || this.roleFor(client.actor, client.token) !== client.role || this.presenceUpdates.take(client.id, now)) return
+    let frame
+    try { frame = JSON.parse(data) } catch { return }
+    if (typeof frame?.scope?.text === 'boolean') {
+      const scope: PresenceScope = { text: frame.scope.text, boardId: this.boards.has(frame.scope.boardId) ? frame.scope.boardId : undefined }
+      if (client.scope.text === scope.text && client.scope.boardId === scope.boardId) return
+      client.scope = scope
+      if (client.activity && !activityInScope(client.activity, scope)) this.publishActivity(socket, client, undefined, now)
+      for (const [peer, state] of this.clients) {
+        if (peer === socket || !state.activity || (state.activityAt ?? 0) < now - 8000 || peer.readyState !== WebSocket.OPEN
+            || this.roleFor(state.actor, state.token) !== state.role || !activityInScope(state.activity, scope)) continue
+        socket.send(JSON.stringify({ type: 'activity', id: state.id, activity: state.activity }))
+      }
+      return
+    }
+    if (this.roomPresenceUpdates.take('room', now)) return
+    const value = frame?.activity
+    let activity: Activity | undefined
+    if (value?.surface === 'board' && this.boards.has(value.boardId) && Array.isArray(value.point) && value.point.length === 2
+        && value.point.every((item: unknown) => typeof item === 'number' && Number.isFinite(item) && Math.abs(item) <= maxBoardCoordinate)
+        && typeof value.tool === 'string' && /^[A-Za-z ]{1,24}$/.test(value.tool)) {
+      activity = { surface: 'board', boardId: value.boardId, point: value.point, tool: value.tool }
+    } else if (value?.surface === 'text' && relative(value.position?.from) && relative(value.position?.to)) {
+      activity = { surface: 'text', position: { from: value.position.from, to: value.position.to } }
+    } else if (value !== null) return
+    if (activity && !activityInScope(activity, client.scope)) return
+    this.publishActivity(socket, client, activity, now)
+  }
+
+  private publishActivity(socket: WebSocket, client: Client, activity: Activity | undefined, now: number) {
+    const previous = client.activity
+    client.activity = activity
+    client.activityAt = now
+    for (const [peer, state] of this.clients) {
+      if (peer === socket || peer.readyState !== WebSocket.OPEN || this.roleFor(state.actor, state.token) !== state.role) continue
+      const next = activity && activityInScope(activity, state.scope) ? activity : null
+      if (!next && (!previous || !activityInScope(previous, state.scope))) continue
+      try { peer.send(JSON.stringify({ type: 'activity', id: client.id, activity: next })) } catch { this.clients.delete(peer) }
+    }
+  }
+
   private receive(socket: WebSocket, client: Client, message: unknown) {
     const now = Date.now()
     if (this.clients.get(socket) !== client || client.expires <= now) {
@@ -456,6 +510,7 @@ export class CollaborationRoom extends DurableObject<Env> {
       return socket.close(4010, 'Room connection expired')
     }
     client.expires = now + idleTimeout
+    if (typeof message === 'string' && message.startsWith('p:')) return this.receivePresence(socket, client, message.slice(2), now)
     client.tokens = Math.min(40, client.tokens + (now - client.refill) / 100)
     client.refill = now
     if (client.tokens < 1) return socket.close(4008, 'Update rate exceeded')
@@ -465,8 +520,8 @@ export class CollaborationRoom extends DurableObject<Env> {
       const role = this.roleFor(client.actor, client.token)
       if (!role) return socket.close(4003, 'Access changed')
       this.pruneClients()
-      if (role === 'viewer' || (!client.editing && this.editorCount() >= editorLimit)) {
-        socket.send(JSON.stringify({ type: 'seat-unavailable', reason: role === 'viewer' ? 'read-only' : 'full' }))
+      if (client.observe || role === 'viewer' || (!client.editing && this.editorCount() >= editorLimit)) {
+        socket.send(JSON.stringify({ type: 'seat-unavailable', reason: client.observe || role === 'viewer' ? 'read-only' : 'full' }))
         return
       }
       client.editing = true
@@ -511,16 +566,35 @@ export class CollaborationRoom extends DurableObject<Env> {
           return
         }
         if (frame.type !== 'board-command') return socket.close(1008, 'Invalid edit command')
-        const change = applyBoardCommand(this.board, frame.command)
-        if ('error' in change) {
+        const rejectBoard = (error: string) => {
           client.sequence = frame.sequence
-          socket.send(JSON.stringify({ type: 'board-rejected', sequence: frame.sequence, error: change.error }))
+          socket.send(JSON.stringify({ type: 'board-rejected', sequence: frame.sequence, error }))
+        }
+        if (frame.command?.action === 'create-board') {
+          const name = typeof frame.command.name === 'string' ? frame.command.name.trim() : ''
+          if (!name || name.length > 48) return rejectBoard('Enter a board name up to 48 characters.')
+          if (this.boards.size >= maxBoards) return rejectBoard('This document already has three boards.')
+          const id = crypto.randomUUID()
+          this.boards.set(id, { name, state: boardObjects() })
+          const update = { type: 'board-created', board: { id, name, objects: [] } }
+          this.boardDirty = true
+          this.acceptEdit(socket, client, frame.sequence)
+          this.broadcast(JSON.stringify(update), socket)
+          socket.send(JSON.stringify({ ...update, sequence: frame.sequence }))
           return
         }
+        const boardId = frame.boardId ?? firstBoardId
+        const board = this.boards.get(boardId)
+        if (!board) return rejectBoard('This board is unavailable.')
+        const objectCount = [...this.boards.values()].reduce((count, item) => count + item.state.objects.size, 0)
+        const change = applyBoardCommand(board.state, frame.command, objectCount)
+        if ('error' in change) {
+          return rejectBoard(change.error)
+        }
         this.boardDirty = true
-        this.broadcast(JSON.stringify({ type: 'board-change', change }), socket)
+        this.broadcast(JSON.stringify({ type: 'board-change', boardId, change }), socket)
         this.acceptEdit(socket, client, frame.sequence)
-        socket.send(JSON.stringify({ type: 'board-change', sequence: frame.sequence, change }))
+        socket.send(JSON.stringify({ type: 'board-change', boardId, sequence: frame.sequence, change }))
         return
       }
       if (!(message instanceof ArrayBuffer) || message.byteLength > maxUpdate) return socket.close(1009, 'Update is too large')
@@ -560,7 +634,7 @@ export class CollaborationRoom extends DurableObject<Env> {
     try {
       await this.ctx.storage.put({
         info: this.info!, snapshot: Y.encodeStateAsUpdate(this.document),
-        ...(boardChanged ? { board: [...this.board.values()] } : {}),
+        ...(boardChanged ? { boards: this.boardSnapshot() } : {}),
         ...(reviewsChanged ? { reviews: [...this.reviews.values()] } : {}),
       })
       for (const [socket, sequence] of batch) {
