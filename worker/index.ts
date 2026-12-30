@@ -5,6 +5,9 @@ import * as decoding from 'lib0/decoding'
 import { createDemoDocument } from '../src/demo'
 import type { BoardObject } from '../src/board-model'
 import { applyBoardCommand } from './board-commands'
+import { imageUploadTimeout, readImage } from './images'
+import { applyReview, reviewFor, type StoredThread } from './reviews'
+import { TokenBucket } from './rate-limit'
 import { Directory, cookie, googleStart, googleCallback, sessionCookie, type Actor, type DocumentInfo, type GoogleSettings } from './identity'
 
 export { Directory }
@@ -28,6 +31,9 @@ const maxBoardCommand = 96 * 1024
 const maxCheckpoint = 512 * 1024
 const participantPrefix = 'participant:'
 const failure = (error: string, status: number) => Response.json({ error }, { status })
+const throttled = (resource: string, seconds: number) => Response.json({ error: `${resource}. Try again in ${seconds} seconds.` }, {
+  status: 429, headers: { 'Retry-After': String(seconds), 'Cache-Control': 'no-store' },
+})
 
 class InvalidBody extends Error {}
 
@@ -105,6 +111,27 @@ export default {
         return Response.json({ id }, { status: 201 })
       }
 
+      const assetPath = /^\/api\/documents\/([a-f0-9-]{36})\/images(?:\/([a-f0-9-]{36}))?$/.exec(path)
+      if (assetPath) {
+        const [, documentId, imageId] = assetPath
+        const room = env.ROOMS.getByName(documentId)
+        const token = request.headers.get('X-Nemo-Share') ?? ''
+        if (request.method === 'GET' && imageId) return room.readAsset(actor, token, imageId)
+        if (request.method === 'POST' && !imageId) {
+          const connection = request.headers.get('X-Nemo-Connection') ?? ''
+          const permit = await room.beginAssetUpload(actor, connection)
+          if ('retry' in permit && permit.retry) return throttled('Image uploads are busy', permit.retry)
+          if (!permit.id) return failure('An active editor seat is required', 403)
+          try {
+            const image = await readImage(request)
+            if (!image) return failure('Choose a PNG or JPEG up to 1 MiB and 2048 pixels per side', 400)
+            return await room.storeAsset(actor, connection, image)
+          } finally {
+            await room.finishAssetUpload(permit.id)
+          }
+        }
+      }
+
       const match = /^\/api\/documents\/([a-f0-9-]{36})(?:\/(open|socket|access))?$/.exec(path)
       if (!match) return failure('Not found', 404)
       const [, id, action] = match
@@ -156,6 +183,14 @@ export class CollaborationRoom extends DurableObject<Env> {
   private document = createDemoDocument()
   private board = new Map<string, BoardObject>()
   private boardDirty = false
+  private reviews = new Map<string, StoredThread>()
+  private reviewsDirty = false
+  private imageReads = new TokenBucket(80, 250)
+  private roomImageReads = new TokenBucket(200, 50)
+  private imageUploads = new TokenBucket(3, 10_000)
+  private roomImageUploads = new TokenBucket(6, 3_000)
+  private activeUploads = new Map<string, { actor: string; expiry: number }>()
+  private reviewWrites = new TokenBucket(5, 3_000)
   private info?: RoomInfo
   private grants: Record<string, string> = {}
   private knownParticipants = new Map<string, KnownParticipant>()
@@ -175,6 +210,7 @@ export class CollaborationRoom extends DurableObject<Env> {
       const snapshot = await ctx.storage.get<Uint8Array>('snapshot')
       const board = await ctx.storage.get<BoardObject[]>('board')
       for (const object of board ?? []) this.board.set(object.id, object)
+      for (const thread of await ctx.storage.get<StoredThread[]>('reviews') ?? []) this.reviews.set(thread.id, thread)
       if (snapshot) {
         this.document.destroy()
         this.document = new Y.Doc()
@@ -221,6 +257,49 @@ export class CollaborationRoom extends DurableObject<Env> {
     const participant: KnownParticipant = { name: actor.name, signedIn: actor.signedIn, rule: previous?.rule ?? 'link' }
     this.knownParticipants.set(actor.id, participant)
     return this.ctx.storage.put(participantPrefix + actor.id, participant)
+  }
+
+  async readAsset(actor: Actor, token: string, id: string) {
+    if (!this.roleFor(actor, token)) return failure('Document unavailable', 403)
+    const retry = this.imageReads.take(actor.id) || this.roomImageReads.take('room')
+    if (retry) return throttled('Image requests are busy', retry)
+    const image = await this.ctx.storage.get<{ bytes: Uint8Array<ArrayBuffer>; type: string }>('image:' + id)
+    if (!this.roleFor(actor, token)) return failure('Document unavailable', 403)
+    if (!image) return failure('Image unavailable', 404)
+    return new Response(image.bytes, { headers: { 'Content-Type': image.type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' } })
+  }
+
+  private canUpload(actor: Actor, connection: string) {
+    return [...this.clients].some(([socket, client]) => client.id === connection && client.actor.id === actor.id
+      && socket.readyState === WebSocket.OPEN && client.expires > Date.now() && client.editing
+      && this.roleFor(actor, client.token) === client.role)
+  }
+
+  async beginAssetUpload(actor: Actor, connection: string) {
+    if (!this.canUpload(actor, connection)) return {}
+    const now = Date.now()
+    for (const [id, upload] of this.activeUploads) if (upload.expiry <= now) this.activeUploads.delete(id)
+    if (this.activeUploads.size >= 4 || [...this.activeUploads.values()].some(upload => upload.actor === actor.id)) return { retry: 2 }
+    const retry = this.imageUploads.take(actor.id, now) || this.roomImageUploads.take('room', now)
+    if (retry) return { retry }
+    const id = crypto.randomUUID()
+    this.activeUploads.set(id, { actor: actor.id, expiry: now + imageUploadTimeout + 5000 })
+    return { id }
+  }
+
+  async finishAssetUpload(id: string) {
+    this.activeUploads.delete(id)
+  }
+
+  async storeAsset(actor: Actor, connection: string, image: NonNullable<Awaited<ReturnType<typeof readImage>>>) {
+    return this.ctx.storage.transaction(async txn => {
+      const used = await txn.get<number>('image-bytes') ?? 0
+      if (!await this.canUpload(actor, connection)) return failure('An active editor seat is required', 403)
+      if (used + image.bytes.byteLength > 8 * 1024 * 1024) return failure('This document has reached its image storage limit', 413)
+      const id = crypto.randomUUID()
+      await txn.put({ ['image:' + id]: image, 'image-bytes': used + image.bytes.byteLength })
+      return Response.json({ id, width: image.width, height: image.height }, { status: 201 })
+    })
   }
 
   async listAccess(actor: Actor) {
@@ -323,9 +402,10 @@ export class CollaborationRoom extends DurableObject<Env> {
     socket.addEventListener('message', event => this.receive(socket, client, event.data))
     const remembered = this.rememberParticipant(actor)
     if (remembered) this.ctx.waitUntil(remembered)
-    socket.send(JSON.stringify({ type: 'admitted', role, editing, saved: !this.dirty.size && !this.saving }))
+    socket.send(JSON.stringify({ type: 'admitted', role, editing, connection: client.id, saved: !this.dirty.size && !this.saving }))
     socket.send(Y.encodeStateAsUpdate(this.document))
     socket.send(JSON.stringify({ type: 'board-snapshot', objects: [...this.board.values()] }))
+    socket.send(JSON.stringify({ type: 'review-snapshot', threads: [...this.reviews.values()].map(thread => reviewFor(thread, actor)) }))
     this.broadcastPresence()
     return new Response(null, { status: 101, webSocket: remote, headers: { 'Sec-WebSocket-Protocol': 'nemodoc' } })
   }
@@ -403,7 +483,34 @@ export class CollaborationRoom extends DurableObject<Env> {
       if (typeof message === 'string') {
         if (message.length > maxBoardCommand) return socket.close(1009, 'Update is too large')
         const frame = JSON.parse(message)
-        if (frame?.type !== 'board-command' || frame.sequence !== client.sequence + 1) return socket.close(1008, 'Invalid board command sequence')
+        if (frame?.sequence !== client.sequence + 1) return socket.close(1008, 'Invalid edit sequence')
+        if (frame.type === 'review-command') {
+          if (message.length > 4096) return socket.close(1009, 'Comment is too large')
+          const retry = this.reviewWrites.take(client.actor.id)
+          if (retry) {
+            client.sequence = frame.sequence
+            socket.send(JSON.stringify({ type: 'review-rejected', sequence: frame.sequence, error: `Comments are being added too quickly. Try again in ${retry} seconds.` }))
+            return
+          }
+          const result = applyReview(this.reviews, frame.command, client.actor, id => {
+            for (const [peer, participant] of this.clients) {
+              if (participant.id === id && peer.readyState === WebSocket.OPEN && this.roleFor(participant.actor, participant.token)) return participant.actor
+            }
+          })
+          if (!result.thread) {
+            client.sequence = frame.sequence
+            socket.send(JSON.stringify({ type: 'review-rejected', sequence: frame.sequence, error: result.error }))
+            return
+          }
+          this.reviewsDirty = true
+          this.acceptEdit(socket, client, frame.sequence)
+          for (const [peer, participant] of this.clients) {
+            if (peer.readyState !== WebSocket.OPEN || this.roleFor(participant.actor, participant.token) !== participant.role) continue
+            try { peer.send(JSON.stringify({ type: 'review-change', thread: reviewFor(result.thread, participant.actor) })) } catch { this.clients.delete(peer) }
+          }
+          return
+        }
+        if (frame.type !== 'board-command') return socket.close(1008, 'Invalid edit command')
         const change = applyBoardCommand(this.board, frame.command)
         if ('error' in change) {
           client.sequence = frame.sequence
@@ -448,10 +555,13 @@ export class CollaborationRoom extends DurableObject<Env> {
     this.dirty = new Map()
     const boardChanged = this.boardDirty
     this.boardDirty = false
+    const reviewsChanged = this.reviewsDirty
+    this.reviewsDirty = false
     try {
       await this.ctx.storage.put({
         info: this.info!, snapshot: Y.encodeStateAsUpdate(this.document),
         ...(boardChanged ? { board: [...this.board.values()] } : {}),
+        ...(reviewsChanged ? { reviews: [...this.reviews.values()] } : {}),
       })
       for (const [socket, sequence] of batch) {
         if (socket.readyState === WebSocket.OPEN) {
@@ -461,6 +571,7 @@ export class CollaborationRoom extends DurableObject<Env> {
       this.ctx.waitUntil(this.project().catch(() => undefined))
     } catch {
       this.boardDirty ||= boardChanged
+      this.reviewsDirty ||= reviewsChanged
       for (const [socket, sequence] of batch) {
         if (!this.dirty.has(socket)) this.dirty.set(socket, sequence)
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: 'save-error' }))

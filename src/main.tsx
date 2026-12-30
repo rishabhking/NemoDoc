@@ -1,13 +1,13 @@
-import Collaboration from '@tiptap/extension-collaboration'
-import { EditorContent, useEditor, useEditorState } from '@tiptap/react'
-import StarterKit from '@tiptap/starter-kit'
-import { StrictMode, useEffect, useRef, useState } from 'react'
+import { StrictMode, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import * as encoding from 'lib0/encoding'
 import * as Y from 'yjs'
 import { Whiteboard } from './Whiteboard'
 import type { BoardChange, BoardCommand, BoardObject, Participant, PendingBoardEdit } from './board-model'
-import { createDemoDocument, documentField, isLoopback } from './demo'
+import { createDemoDocument, isLoopback } from './demo'
+import { DocumentEditor } from './editor/DocumentEditor'
+import type { ReviewCommand, ReviewThread } from './editor/review-model'
+import { createImageCache, type ImageReference } from './editor/images'
 import './styles.css'
 
 const workspaceEnabled = import.meta.env.MODE === 'shared' || (import.meta.env.DEV && isLoopback(window.location.hostname))
@@ -211,6 +211,8 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
   const [pendingBoard, setPendingBoard] = useState<PendingBoardEdit[]>([])
   const [boardNotice, setBoardNotice] = useState('')
   const [participants, setParticipants] = useState<Participant[]>([])
+  const [threads, setThreads] = useState<ReviewThread[]>([])
+  const [reviewError, setReviewError] = useState('')
   const [view, setView] = useState<'Document' | 'Split view' | 'Full board'>('Split view')
   const [status, setStatus] = useState('Connecting')
   const [editable, setEditable] = useState(false)
@@ -222,7 +224,23 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
   const [requestingSeat, setRequestingSeat] = useState(false)
   const [accessRevoked, setAccessRevoked] = useState(false)
   const socketRef = useRef<WebSocket | null>(null)
+  const connectionId = useRef('')
   const sendBoard = useRef<((command: BoardCommand) => void) | null>(null)
+  const sendReview = useRef<((command: ReviewCommand) => boolean) | null>(null)
+
+  const imagePath = `/api/documents/${doc.id}/images`
+  const imageCache = useMemo(() => createImageCache(imagePath, token), [imagePath, token])
+  const imageAccess = {
+    async upload(file: File): Promise<ImageReference> {
+      const response = await fetch(imagePath, {
+        method: 'POST', body: file,
+        headers: { 'X-Nemo-Connection': connectionId.current, 'Content-Type': file.type },
+      })
+      if (!response.ok) throw new Error((await response.json() as { error: string }).error)
+      return response.json()
+    },
+    load: imageCache.load,
+  }
 
   useEffect(() => {
     // A deferred start lets React clean up a trial mount before it opens a socket.
@@ -231,6 +249,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
     return () => {
       window.clearTimeout(timer)
       disconnect?.()
+      imageCache.clear()
     }
 
     function connect() {
@@ -274,6 +293,16 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         socket.send(JSON.stringify({ type: 'board-command', sequence: number, command }))
       }
 
+      sendReview.current = command => {
+        if (!editing || !initialized || socket.readyState !== WebSocket.OPEN) {
+          setReviewError('Reopen the document before commenting again.')
+          return false
+        }
+        setReviewError('')
+        socket.send(JSON.stringify({ type: 'review-command', sequence: nextEdit(), command }))
+        return true
+      }
+
       const sendUpdate = (update: Uint8Array, origin: unknown) => {
         if (origin === socket || !editing || socket.readyState !== WebSocket.OPEN) return
         const frame = encoding.createEncoder()
@@ -296,6 +325,17 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         const message = JSON.parse(event.data)
         if (message.type === 'presence') setParticipants(message.participants)
         if (message.type === 'board-snapshot') setBoard(message.objects)
+        if (message.type === 'review-snapshot') setThreads(message.threads)
+        if (message.type === 'review-change') {
+          const thread: ReviewThread = message.thread
+          setThreads(previous => previous.some(item => item.id === thread.id)
+            ? previous.map(item => item.id === thread.id ? thread : item) : [...previous, thread])
+        }
+        if (message.type === 'review-rejected') {
+          unsaved.delete(message.sequence)
+          setReviewError(message.error)
+          showSaveStatus()
+        }
         if (message.type === 'board-change') {
           const update: BoardChange = message.change
           if (message.sequence !== undefined) setPendingBoard(pending => pending.filter(edit => edit.sequence !== message.sequence))
@@ -318,6 +358,7 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
           showSaveStatus()
         }
         if (message.type === 'admitted') {
+          if (message.connection) connectionId.current = message.connection
           if (message.reset) {
             shared.destroy()
             shared = new Y.Doc()
@@ -357,11 +398,13 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         window.clearInterval(heartbeatTimer)
         setRequestingSeat(false)
         editing = false
+        connectionId.current = ''
         setEditable(false)
         setParticipants([])
         setPendingBoard([])
         setStatus(event.code === 4003 ? 'Access changed' : 'Disconnected')
         if (event.code === 4003) {
+          imageCache.clear()
           setAccessRevoked(true)
           setDocument(null)
           setBoard(null)
@@ -378,9 +421,11 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
         shared.destroy()
         socketRef.current = null
         sendBoard.current = null
+        sendReview.current = null
+        connectionId.current = ''
       }
     }
-  }, [doc.id, token])
+  }, [doc.id, token, imageCache])
 
   if (accessRevoked) return <Layout status="Access changed">
     <h1>Document unavailable</h1>
@@ -431,7 +476,8 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
           aria-pressed={view === option} onClick={() => setView(option)}>{option}</button>)}
       </div>
       <div className={view === 'Split view' ? 'room-panels room-panels-split' : 'room-panels'}>
-        <div hidden={view === 'Full board'}><DocumentEditor document={document} editable={editable} /></div>
+        <div hidden={view === 'Full board'}><DocumentEditor document={document} editable={editable} title={doc.title} images={imageAccess}
+          review={{ threads, participants, error: reviewError, send: command => sendReview.current?.(command) ?? false }} /></div>
         <div hidden={view === 'Document'}>
           {boardNotice && <p role="status">{boardNotice}</p>}
           {board && <Whiteboard objects={board} pending={pendingBoard} editable={editable} onCommand={command => sendBoard.current?.(command)} />}
@@ -439,85 +485,6 @@ function LiveDocument({ doc, token, change, error }: { doc: Doc; token: string; 
       </div>
     </> : <p>Waiting for room access.</p>}
   </Layout>
-}
-
-function DocumentEditor({ document, editable = true }: { document: Y.Doc; editable?: boolean }) {
-  const editor = useEditor({
-    editable,
-    extensions: [
-      StarterKit.configure({ undoRedo: false, heading: { levels: [2, 3] }, link: { openOnClick: false } }),
-      Collaboration.configure({ document, field: documentField }),
-    ],
-    editorProps: {
-      attributes: { 'aria-label': 'Document body', role: 'textbox', 'aria-multiline': 'true' },
-    },
-  }, [document])
-
-  useEffect(() => { editor?.setEditable(editable) }, [editor, editable])
-
-  const state = useEditorState({
-    editor,
-    selector: ({ editor }) => {
-      if (!editor) return null
-
-      const { doc } = editor.state
-      const text = doc.textBetween(0, doc.content.size, ' ').trim()
-
-      return {
-        bold: editor.isActive('bold'),
-        italic: editor.isActive('italic'),
-        bulletList: editor.isActive('bulletList'),
-        heading: editor.isActive('heading', { level: 2 }) ? '2' : editor.isActive('heading', { level: 3 }) ? '3' : '0',
-        words: text ? text.split(/\s+/).length : 0,
-      }
-    },
-  })
-
-  if (!editor || !state) return null
-
-  return (
-    <section className="editor-frame" aria-label="Document editor">
-      <div className="toolbar" hidden={!editable} role="group" aria-label="Text formatting">
-        <select
-          aria-label="Paragraph style"
-          value={state.heading}
-          onChange={(event) => {
-            const style = event.target.value
-            const command = editor.chain().focus()
-            if (style === '0') command.setParagraph().run()
-            else command.setHeading({ level: style === '2' ? 2 : 3 }).run()
-          }}
-        >
-          <option value="0">Body text</option>
-          <option value="2">Heading</option>
-          <option value="3">Subheading</option>
-        </select>
-        <button
-          type="button"
-          aria-label="Bold"
-          aria-pressed={state.bold}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => editor.chain().focus().toggleBold().run()}
-        ><strong>B</strong></button>
-        <button
-          type="button"
-          aria-label="Italic"
-          aria-pressed={state.italic}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => editor.chain().focus().toggleItalic().run()}
-        ><em>I</em></button>
-        <button
-          type="button"
-          aria-pressed={state.bulletList}
-          onMouseDown={(event) => event.preventDefault()}
-          onClick={() => editor.chain().focus().toggleBulletList().run()}
-        >Bullet list</button>
-        <span className="word-count">{state.words} {state.words === 1 ? 'word' : 'words'}</span>
-      </div>
-
-      <EditorContent className="editor-paper" editor={editor} />
-    </section>
-  )
 }
 
 const root = document.getElementById('root')

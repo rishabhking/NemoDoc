@@ -16,10 +16,13 @@
     "deploy:shared": "npm run typecheck && cf deploy --mode shared"
   },
   "dependencies": {
+    "@tiptap/core": "^3.35.3",
     "@tiptap/extension-collaboration": "^3.35.3",
+    "@tiptap/extension-list": "^3.35.3",
     "@tiptap/pm": "^3.35.3",
     "@tiptap/react": "^3.35.3",
     "@tiptap/starter-kit": "^3.35.3",
+    "@tiptap/y-tiptap": "^3.3.3",
     "lib0": "^0.2.121",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
